@@ -2,6 +2,88 @@
 
 import { Sparkles, X } from 'lucide-react';
 import { useState } from 'react';
+import { formatApiError } from '@/lib/format-error';
+
+export interface AgentOutcome {
+  message: string;
+  isError: boolean;
+  clearInput: boolean;
+  refresh: boolean;
+}
+
+/**
+ * Formats HTTP and JSON responses from `/api/ingest/agent` into safe display text,
+ * ensuring Zod error objects and ignored actions never crash JSX or show `'Done'`.
+ */
+export function formatAgentResult(
+  ok: boolean,
+  status: number,
+  data: Record<string, unknown> | null
+): AgentOutcome {
+  if (!ok) {
+    return {
+      message: formatApiError(data?.error ?? data?.message, `Request failed (${status})`),
+      isError: true,
+      clearInput: false,
+      refresh: false,
+    };
+  }
+  if (data?.type === 'answer' && typeof data.answer === 'string') {
+    return { message: data.answer, isError: false, clearInput: false, refresh: false };
+  }
+  if (data?.type === 'blocked_url' && typeof data.message === 'string') {
+    return { message: data.message, isError: true, clearInput: false, refresh: false };
+  }
+  if (data?.type === 'error' && typeof data.message === 'string') {
+    return { message: data.message, isError: true, clearInput: false, refresh: false };
+  }
+  if (data?.type === 'ingest') {
+    if (data.action === 'ignored') {
+      return {
+        message: 'Ignored: input did not appear to be a job application.',
+        isError: false,
+        clearInput: false,
+        refresh: false,
+      };
+    }
+    if (data.action === 'duplicate_ignored') {
+      return {
+        message: 'Duplicate ignored: this application capture is already tracked.',
+        isError: false,
+        clearInput: false,
+        refresh: false,
+      };
+    }
+    if (data.application && typeof data.application === 'object') {
+      const app = data.application as {
+        companyName?: string;
+        roleTitle?: string;
+        currentStatus?: string;
+      };
+      const actionLabel = String(data.action ?? 'saved').toUpperCase();
+      return {
+        message: `${actionLabel}: ${app.companyName ?? 'Unknown'} — ${app.roleTitle ?? 'Unknown'} (${app.currentStatus ?? 'applied'})`,
+        isError: false,
+        clearInput: true,
+        refresh: true,
+      };
+    }
+  }
+  if (data?.error !== undefined) {
+    return {
+      message: formatApiError(data.error, 'Request failed'),
+      isError: true,
+      clearInput: false,
+      refresh: false,
+    };
+  }
+  return {
+    message: typeof data?.message === 'string' ? data.message : 'Done',
+    isError: false,
+    clearInput: false,
+    refresh: false,
+  };
+}
 
 export function AgentCaptureDrawer({
   open,
@@ -15,6 +97,7 @@ export function AgentCaptureDrawer({
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [response, setResponse] = useState<string | null>(null);
+  const [isError, setIsError] = useState(false);
 
   if (!open) return null;
 
@@ -23,28 +106,22 @@ export function AgentCaptureDrawer({
     if (!input.trim()) return;
     setLoading(true);
     setResponse(null);
+    setIsError(false);
     try {
       const res = await fetch('/api/ingest/agent', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ input, mode: 'auto' }),
       });
-      const data = await res.json();
-      if (data.type === 'answer') {
-        setResponse(data.answer);
-      } else if (data.type === 'blocked_url') {
-        setResponse(data.message);
-      } else if (data.type === 'ingest' && data.application) {
-        setResponse(
-          `${data.action.toUpperCase()}: ${data.application.companyName} — ${data.application.roleTitle} (${data.application.currentStatus})`
-        );
-        setInput('');
-        onIngested();
-      } else {
-        setResponse(data.error || data.message || 'Done');
-      }
+      const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      const outcome = formatAgentResult(res.ok, res.status, data);
+      setResponse(outcome.message);
+      setIsError(outcome.isError);
+      if (outcome.clearInput) setInput('');
+      if (outcome.refresh) onIngested();
     } catch (err) {
       setResponse(err instanceof Error ? err.message : 'Request failed');
+      setIsError(true);
     } finally {
       setLoading(false);
     }
@@ -82,7 +159,13 @@ export function AgentCaptureDrawer({
         </form>
 
         {response && (
-          <div className="mt-4 rounded-lg border border-zinc-800 bg-zinc-900 p-3 text-sm text-zinc-200">
+          <div
+            className={`mt-4 rounded-lg border p-3 text-sm ${
+              isError
+                ? 'border-rose-500/40 bg-rose-950/30 text-rose-200'
+                : 'border-zinc-800 bg-zinc-900 text-zinc-200'
+            }`}
+          >
             {response}
           </div>
         )}

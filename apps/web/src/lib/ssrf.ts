@@ -6,15 +6,24 @@ const PRIVATE_HOST_PATTERNS = [
   /^10\./,
   /^192\.168\./,
   /^169\.254\./,
-  /^0\.0\.0\.0$/,
+  /^0\./,
   /^172\.(1[6-9]|2\d|3[0-1])\./,
+  /^\[?::\]?$/,
   /^\[?::1\]?$/,
-  /^\[?fe80:/i,
-  /^\[?fc00:/i,
-  /^\[?fd00:/i,
+  /^\[?::ffff:/i,
+  /^\[?fe[89ab][0-9a-f]:/i,
+  /^\[?f[cd][0-9a-f]{2}:/i,
   /\.local$/i,
   /\.internal$/i,
 ];
+
+async function cancelBodySafely(res: Response): Promise<void> {
+  try {
+    await res.body?.cancel();
+  } catch {
+    // Ignore stream cancellation errors when body is already closed or mocked.
+  }
+}
 
 const MAX_REDIRECTS = 5;
 
@@ -70,6 +79,10 @@ export async function fetchReadablePageText(
 
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers?.get?.('location');
+        await cancelBodySafely(res);
+        if (redirects === MAX_REDIRECTS) {
+          return { ok: false, blocked: false, reason: 'Too many redirects' };
+        }
         if (!location) {
           return { ok: false, blocked: false, reason: `HTTP ${res.status} without Location` };
         }
@@ -91,11 +104,8 @@ export async function fetchReadablePageText(
       return { ok: false, blocked: false, reason: 'Fetch failed' };
     }
 
-    if (res.status >= 300 && res.status < 400) {
-      return { ok: false, blocked: false, reason: 'Too many redirects' };
-    }
-
     if (res.status === 401 || res.status === 403 || res.status === 429) {
+      await cancelBodySafely(res);
       return {
         ok: false,
         blocked: true,
@@ -103,6 +113,7 @@ export async function fetchReadablePageText(
       };
     }
     if (!res.ok) {
+      await cancelBodySafely(res);
       return { ok: false, blocked: false, reason: `HTTP ${res.status}` };
     }
 

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ExtractedApplicationSchema, type ApplicationRecord, type ExtractedApplication, type IngestChannel, type IngestStatus } from '@job-tracker/core';
 import { POST as capturePost } from '../app/api/ingest/capture/route';
+import { db } from '../db';
 import { drizzleIngestStore, processIngestCandidate, type IngestStore } from '../lib/ingest-service';
 import { extractStructuredJson } from '../lib/llm';
 
@@ -295,6 +296,103 @@ describe('processIngestCandidate', () => {
     expect(res.application?.needsReview).toBe(true);
     expect(store._logs.get('firefox_ext:url-tz')?.status).toBe('needs_review');
   });
+
+  it('runs mutation steps inside store.runInTransaction when provided', async () => {
+    const store = makeMemoryStore();
+    const txCalls: string[] = [];
+    store.runInTransaction = vi.fn(async (fn) => {
+      txCalls.push('begin');
+      const result = await fn(store);
+      txCalls.push('commit');
+      return result;
+    });
+
+    const res = await processIngestCandidate(
+      {
+        channel: 'firefox_ext',
+        externalId: 'url-tx',
+        extracted,
+        jobUrl: 'https://www.linkedin.com/jobs/view/777/',
+        occurredAt: new Date('2026-12-04T10:00:00Z'),
+        rawPayload: {},
+      },
+      store
+    );
+
+    expect(res.action).toBe('created');
+    expect(store.runInTransaction).toHaveBeenCalledTimes(1);
+    expect(txCalls).toEqual(['begin', 'commit']);
+  });
+});
+
+describe('drizzleIngestStore atomicity', () => {
+  it('upsertCompany uses onConflictDoNothing and falls back to select on conflict', async () => {
+    const existingCompany = {
+      id: 'comp-existing',
+      name: 'Linear',
+      normalizedName: 'linear',
+      domain: 'linear.app',
+      websiteUrl: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    const returningMock = vi.fn().mockResolvedValue([]);
+    const onConflictDoNothingMock = vi.fn().mockReturnValue({ returning: returningMock });
+    const valuesMock = vi.fn().mockReturnValue({ onConflictDoNothing: onConflictDoNothingMock });
+    vi.spyOn(db, 'insert').mockReturnValue({ values: valuesMock } as unknown as ReturnType<typeof db.insert>);
+
+    const selectWhereMock = vi.fn().mockResolvedValue([existingCompany]);
+    const fromMock = vi.fn().mockReturnValue({ where: selectWhereMock });
+    vi.spyOn(db, 'select').mockReturnValue({ from: fromMock } as unknown as ReturnType<typeof db.select>);
+
+    const company = await drizzleIngestStore.upsertCompany({
+      name: 'Linear',
+      normalizedName: 'linear',
+      domain: 'linear.app',
+    });
+
+    expect(onConflictDoNothingMock).toHaveBeenCalledTimes(1);
+    expect(company).toEqual(existingCompany);
+  });
+
+  it('runInTransaction delegates mutations to db.transaction', async () => {
+    const txMock = {
+      select: vi.fn(),
+      insert: vi.fn(),
+      update: vi.fn(),
+      delete: vi.fn(),
+    };
+    const transactionSpy = vi
+      .spyOn(db, 'transaction')
+      .mockImplementation(async (cb) => cb(txMock as unknown as Parameters<Parameters<typeof db.transaction>[0]>[0]));
+
+    const result = await drizzleIngestStore.runInTransaction!(async (txStore) => {
+      const selectWhereMock = vi.fn().mockResolvedValue([]);
+      txMock.select.mockReturnValue({ from: vi.fn().mockReturnValue({ where: selectWhereMock }) });
+      const existing = await txStore.findIngestionLog('firefox_ext', 'ext-1');
+      return existing;
+    });
+
+    expect(transactionSpy).toHaveBeenCalledTimes(1);
+    expect(txMock.select).toHaveBeenCalledTimes(1);
+    expect(result).toBeNull();
+  });
+
+  it('listFailedLogs queries failed rows capped by limit', async () => {
+    const failedRows = [
+      { channel: 'gmail_inbox' as const, externalId: 'msg-1', rawPayload: { id: 'msg-1' } },
+    ];
+    const limitMock = vi.fn().mockResolvedValue(failedRows);
+    const orderByMock = vi.fn().mockReturnValue({ limit: limitMock });
+    const whereMock = vi.fn().mockReturnValue({ orderBy: orderByMock });
+    const fromMock = vi.fn().mockReturnValue({ where: whereMock });
+    vi.spyOn(db, 'select').mockReturnValue({ from: fromMock } as unknown as ReturnType<typeof db.select>);
+
+    const rows = await drizzleIngestStore.listFailedLogs(['gmail_inbox', 'gmail_sent'], 20);
+    expect(limitMock).toHaveBeenCalledWith(20);
+    expect(rows).toEqual(failedRows);
+  });
 });
 
 describe('extractStructuredJson', () => {
@@ -398,6 +496,9 @@ describe('POST /api/ingest/capture', () => {
     vi.stubEnv('LLM_API_KEY', 'test-gemini-key');
 
     const memStore = makeMemoryStore();
+    vi.spyOn(drizzleIngestStore, 'runInTransaction').mockImplementation(async (fn) =>
+      fn(drizzleIngestStore)
+    );
     vi.spyOn(drizzleIngestStore, 'findIngestionLog').mockImplementation((c, e) => memStore.findIngestionLog(c, e));
     const upsertLogSpy = vi.spyOn(drizzleIngestStore, 'upsertIngestionLog').mockImplementation((entry) => memStore.upsertIngestionLog(entry));
     vi.spyOn(drizzleIngestStore, 'listRecentApplications').mockImplementation(() => memStore.listRecentApplications());

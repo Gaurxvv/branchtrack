@@ -7,18 +7,24 @@ import { describe, expect, it } from 'vitest';
 // Vitest uses classic JSX transform because tsconfig.json sets "jsx": "preserve" for Next.js.
 (globalThis as { React?: typeof React }).React = React;
 
-import { AgentCaptureDrawer } from '../components/agent-capture-drawer';
-import { ApplicationDrawer } from '../components/application-drawer';
+import { AgentCaptureDrawer, formatAgentResult } from '../components/agent-capture-drawer';
+import { ApplicationDrawer, ApplicationDrawerContent } from '../components/application-drawer';
 import { BranchExplorer } from '../components/branch-explorer';
 import { flattenTreeToFlow } from '../components/branch-flow-graph';
 import { BranchTreeTable } from '../components/branch-tree-table';
+import { DashboardShell } from '../components/dashboard-shell';
 import { KpiStrip } from '../components/kpi-strip';
 import {
   buildMonthlyChartSeries,
   MonthlyCharts,
   type MonthlySeriesItem,
 } from '../components/monthly-charts';
-import { ReviewQueueDrawer } from '../components/review-queue-drawer';
+import {
+  buildMergeCandidates,
+  ReviewQueueDrawer,
+  ReviewQueueDrawerContent,
+} from '../components/review-queue-drawer';
+import { formatApiError } from '../lib/format-error';
 
 function makeApp(overrides: Partial<ApplicationRecord> = {}): ApplicationRecord {
   return {
@@ -247,5 +253,160 @@ describe('BranchFlowGraph & Branch Explorer components', () => {
       })
     );
     expect(reviewHtml).toContain('Needs Review (0)');
+  });
+
+  it('formats 400 Zod flattened object errors and ignored responses safely in AgentCaptureDrawer', () => {
+    expect(
+      formatApiError(
+        {
+          formErrors: ['Invalid input'],
+          fieldErrors: { input: ['String must contain at least 1 character(s)'] },
+        },
+        'Fallback'
+      )
+    ).toBe('Invalid input; input: String must contain at least 1 character(s)');
+
+    const badReq = formatAgentResult(false, 400, {
+      error: {
+        formErrors: [],
+        fieldErrors: { input: ['Required'] },
+      },
+    });
+    expect(badReq.isError).toBe(true);
+    expect(typeof badReq.message).toBe('string');
+    expect(badReq.message).toContain('Required');
+
+    const ignored = formatAgentResult(true, 200, {
+      type: 'ingest',
+      action: 'ignored',
+    });
+    expect(ignored.isError).toBe(false);
+    expect(ignored.message).not.toBe('Done');
+    expect(ignored.message.toLowerCase()).toContain('ignored');
+
+    const dup = formatAgentResult(true, 200, {
+      type: 'ingest',
+      action: 'duplicate_ignored',
+    });
+    expect(dup.isError).toBe(false);
+    expect(dup.message).not.toBe('Done');
+    expect(dup.message.toLowerCase()).toContain('duplicate');
+  });
+
+  it('renders loading/error states and roleCategory select in ApplicationDrawer', () => {
+    const loadingHtml = renderToStaticMarkup(
+      React.createElement(ApplicationDrawer, {
+        applicationId: '11111111-1111-4111-8111-111111111111',
+        onClose: () => {},
+        onUpdated: () => {},
+      })
+    );
+    expect(loadingHtml).toContain('Loading');
+
+    const errorHtml = renderToStaticMarkup(
+      React.createElement(ApplicationDrawerContent, {
+        app: null,
+        events: [],
+        loading: false,
+        error: 'Failed to load application details',
+        note: '',
+        onNoteChange: () => {},
+        onStatusChange: () => {},
+        onRoleCategoryChange: () => {},
+        onAddNote: (e: React.FormEvent) => e.preventDefault(),
+        onClose: () => {},
+      })
+    );
+    expect(errorHtml).toContain('Failed to load application details');
+    expect(errorHtml).toContain('aria-label="Close"');
+
+    const detailHtml = renderToStaticMarkup(
+      React.createElement(ApplicationDrawerContent, {
+        app: {
+          id: '11111111-1111-4111-8111-111111111111',
+          companyName: 'Vercel',
+          roleTitle: 'Senior Frontend Engineer',
+          roleCategory: 'frontend',
+          source: 'linkedin',
+          appliedMonth: '2026-12',
+          currentStatus: 'interview',
+          jobUrl: 'https://vercel.com/careers/fe',
+          jdSummary: null,
+        },
+        events: [],
+        loading: false,
+        error: 'Update failed',
+        note: '',
+        onNoteChange: () => {},
+        onStatusChange: () => {},
+        onRoleCategoryChange: () => {},
+        onAddNote: (e: React.FormEvent) => e.preventDefault(),
+        onClose: () => {},
+      })
+    );
+    expect(detailHtml).toContain('Update failed');
+    expect(detailHtml).toContain('aria-label="Role Category"');
+    expect(detailHtml).toContain('ai_ml');
+    expect(detailHtml).toContain('fullstack');
+  });
+
+  it('renders Review Queue count and Sign Out button in DashboardShell', () => {
+    const shellHtml = renderToStaticMarkup(
+      React.createElement(DashboardShell, { ownerEmail: 'gaurav@gmail.com' })
+    );
+    expect(shellHtml).toContain('BranchTrack');
+    expect(shellHtml).toContain('Review Queue (0)');
+    expect(shellHtml).toContain('Sign Out');
+  });
+
+  it('renders merge controls and error state in ReviewQueueDrawer', () => {
+    const candidates = buildMergeCandidates(
+      [
+        {
+          id: 'target-1',
+          companyName: 'Linear',
+          roleTitle: 'Frontend Engineer',
+          appliedMonth: '2026-12',
+          needsReview: false,
+        },
+        {
+          id: 'item-1',
+          companyName: 'Linear',
+          roleTitle: 'General Engineering',
+          appliedMonth: '2026-12',
+          needsReview: true,
+        },
+      ],
+      'item-1'
+    );
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]!.id).toBe('target-1');
+
+    const reviewHtml = renderToStaticMarkup(
+      React.createElement(ReviewQueueDrawerContent, {
+        items: [
+          {
+            id: 'item-1',
+            companyName: 'Linear',
+            roleTitle: 'General Engineering',
+            source: 'email_outreach',
+            appliedMonth: '2026-12',
+            confidence: 0.65,
+          },
+        ],
+        mergeCandidates: candidates,
+        mergeTargets: { 'item-1': 'target-1' },
+        error: 'Merge target not found',
+        loading: false,
+        busyId: null,
+        onMergeTargetChange: () => {},
+        onAction: () => {},
+        onClose: () => {},
+      })
+    );
+    expect(reviewHtml).toContain('Needs Review (1)');
+    expect(reviewHtml).toContain('Merge target not found');
+    expect(reviewHtml).toContain('Linear — Frontend Engineer (2026-12)');
+    expect(reviewHtml).toContain('Merge');
   });
 });

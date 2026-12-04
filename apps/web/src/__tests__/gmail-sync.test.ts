@@ -18,6 +18,7 @@ vi.mock('@/lib/auth', () => ({
 }));
 
 import { requireOwnerSession } from '@/lib/auth';
+import { ownerSettings } from '@/db/schema';
 import { POST as cronPost } from '../app/api/cron/gmail-sync/route';
 import { POST as manualSyncPost } from '../app/api/sync/gmail/route';
 import { encryptSecret } from '../lib/crypto';
@@ -397,12 +398,311 @@ describe('syncGmailForOwner', () => {
         subject: 'Applying for Failing role',
       }),
     });
-    expect(updateOwnerSettings).toHaveBeenCalledWith(
-      expect.objectContaining({
-        gmailHistoryId: '500',
+    expect(updateOwnerSettings).toHaveBeenCalledWith({
+      gmailTokenInvalid: false,
+      lastSyncedAt: expect.any(Date),
+    });
+  });
+
+  it('paginates history.list and messages.list via nextPageToken and excludes drafts', async () => {
+    vi.stubEnv('ENCRYPTION_KEY', TEST_KEY);
+    const encrypted = encryptSecret('refresh-token-1', TEST_KEY);
+    const updateOwnerSettings = vi.fn(async () => {});
+    const extractJson = vi.fn(async () => sampleExtracted);
+    const ingestCandidate = vi.fn(async () => ({ action: 'created' as const }));
+
+    const histFetch = makeGmailFetchMock({
+      profile: { status: 200, body: { historyId: '600' } },
+      'history?startHistoryId=400&historyTypes=messageAdded': {
+        status: 200,
+        body: {
+          history: [{ messagesAdded: [{ message: { id: 'msg-p1' } }] }],
+          nextPageToken: 'page-2',
+        },
+      },
+      'history?startHistoryId=400&historyTypes=messageAdded&pageToken=page-2': {
+        status: 200,
+        body: {
+          history: [{ messagesAdded: [{ message: { id: 'msg-p2' } }] }],
+        },
+      },
+      'messages/msg-p1?format=full': {
+        status: 200,
+        body: {
+          id: 'msg-p1',
+          threadId: 'thr-p1',
+          labelIds: ['INBOX'],
+          snippet: 'Interview invite 1',
+          payload: {
+            headers: [
+              { name: 'From', value: 'recruiting@vercel.com' },
+              { name: 'To', value: 'gaurav@gmail.com' },
+              { name: 'Subject', value: 'Interview 1' },
+            ],
+          },
+        },
+      },
+      'messages/msg-p2?format=full': {
+        status: 200,
+        body: {
+          id: 'msg-p2',
+          threadId: 'thr-p2',
+          labelIds: ['INBOX'],
+          snippet: 'Interview invite 2',
+          payload: {
+            headers: [
+              { name: 'From', value: 'recruiting@linear.app' },
+              { name: 'To', value: 'gaurav@gmail.com' },
+              { name: 'Subject', value: 'Interview 2' },
+            ],
+          },
+        },
+      },
+    });
+
+    const histSummary = await syncGmailForOwner({
+      getOwnerSettings: async () => ({
+        id: 1,
+        ownerEmail: 'gaurav@gmail.com',
+        encryptedGmailRefreshToken: encrypted,
+        gmailHistoryId: '400',
         gmailTokenInvalid: false,
-        lastSyncedAt: expect.any(Date),
+      }),
+      updateOwnerSettings,
+      fetchFn: histFetch,
+      extractJson: extractJson as unknown as GmailSyncDeps['extractJson'],
+      ingestCandidate,
+      ingestStore: {
+        findIngestionLog: async () => null,
+        upsertIngestionLog: async () => {},
+        listFailedLogs: async () => [],
+      },
+    });
+    expect(histSummary).toEqual({ inspected: 2, processed: 2, ignored: 0, failed: 0 });
+    expect(updateOwnerSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ gmailHistoryId: '600' })
+    );
+
+    const listFetch = makeGmailFetchMock({
+      profile: { status: 200, body: { historyId: '700' } },
+      'messages?q=newer_than%3A60d%20-in%3Adrafts&maxResults=100': {
+        status: 200,
+        body: { messages: [{ id: 'msg-l1' }], nextPageToken: 'm-page-2' },
+      },
+      'messages?q=newer_than%3A60d%20-in%3Adrafts&maxResults=100&pageToken=m-page-2': {
+        status: 200,
+        body: { messages: [{ id: 'msg-l2' }] },
+      },
+      'messages/msg-l1?format=full': { status: 404, body: {} },
+      'messages/msg-l2?format=full': { status: 410, body: {} },
+    });
+
+    const listSummary = await syncGmailForOwner({
+      getOwnerSettings: async () => ({
+        id: 1,
+        ownerEmail: 'gaurav@gmail.com',
+        encryptedGmailRefreshToken: encrypted,
+        gmailHistoryId: null,
+        gmailTokenInvalid: false,
+      }),
+      updateOwnerSettings,
+      fetchFn: listFetch,
+      ingestStore: {
+        findIngestionLog: async () => null,
+        upsertIngestionLog: async () => {},
+        listFailedLogs: async () => [],
+      },
+    });
+    expect(listSummary).toEqual({ inspected: 0, processed: 0, ignored: 0, failed: 0 });
+    expect(listFetch).toHaveBeenCalledWith(
+      'https://gmail.googleapis.com/gmail/v1/users/me/messages?q=newer_than%3A60d%20-in%3Adrafts&maxResults=100&pageToken=m-page-2',
+      expect.anything()
+    );
+  });
+
+  it('caps history.list and messages.list pagination at 5 pages', async () => {
+    vi.stubEnv('ENCRYPTION_KEY', TEST_KEY);
+    const encrypted = encryptSecret('refresh-token-1', TEST_KEY);
+    let listCalls = 0;
+    const cappedFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === 'https://oauth2.googleapis.com/token') {
+        return { ok: true, status: 200, json: async () => ({ access_token: 'access-123' }) } as Response;
+      }
+      if (url.endsWith('/profile')) {
+        return { ok: true, status: 200, json: async () => ({ historyId: '800' }) } as Response;
+      }
+      if (url.includes('/messages?')) {
+        listCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ messages: [], nextPageToken: `tok-${listCalls}` }),
+        } as Response;
+      }
+      return { ok: false, status: 404, json: async () => ({}) } as Response;
+    }) as unknown as typeof fetch;
+
+    await syncGmailForOwner({
+      getOwnerSettings: async () => ({
+        id: 1,
+        ownerEmail: 'gaurav@gmail.com',
+        encryptedGmailRefreshToken: encrypted,
+        gmailHistoryId: null,
+        gmailTokenInvalid: false,
+      }),
+      updateOwnerSettings: async () => {},
+      fetchFn: cappedFetch,
+      ingestStore: {
+        findIngestionLog: async () => null,
+        upsertIngestionLog: async () => {},
+        listFailedLogs: async () => [],
+      },
+    });
+
+    expect(listCalls).toBe(5);
+  });
+
+  it('skips 404/410 deleted messages and keeps gmailHistoryId unadvanced on transient 5xx/429 errors', async () => {
+    vi.stubEnv('ENCRYPTION_KEY', TEST_KEY);
+    const encrypted = encryptSecret('refresh-token-1', TEST_KEY);
+    const updateOwnerSettings = vi.fn(async () => {});
+
+    const fetchFn = makeGmailFetchMock({
+      profile: { status: 200, body: { historyId: '550' } },
+      'history?startHistoryId=400&historyTypes=messageAdded': {
+        status: 200,
+        body: {
+          history: [
+            {
+              messagesAdded: [
+                { message: { id: 'msg-deleted' } },
+                { message: { id: 'msg-503' } },
+              ],
+            },
+          ],
+        },
+      },
+      'messages/msg-deleted?format=full': { status: 404, body: { error: 'Not Found' } },
+      'messages/msg-503?format=full': { status: 503, body: { error: 'Unavailable' } },
+    });
+
+    const summary = await syncGmailForOwner({
+      getOwnerSettings: async () => ({
+        id: 1,
+        ownerEmail: 'gaurav@gmail.com',
+        encryptedGmailRefreshToken: encrypted,
+        gmailHistoryId: '400',
+        gmailTokenInvalid: false,
+      }),
+      updateOwnerSettings,
+      fetchFn,
+      ingestStore: {
+        findIngestionLog: async () => null,
+        upsertIngestionLog: async () => {},
+        listFailedLogs: async () => [],
+      },
+    });
+
+    expect(summary).toEqual({ inspected: 0, processed: 0, ignored: 0, failed: 1 });
+    expect(updateOwnerSettings).toHaveBeenCalledWith({
+      gmailTokenInvalid: false,
+      lastSyncedAt: expect.any(Date),
+    });
+    expect(updateOwnerSettings).not.toHaveBeenCalledWith(
+      expect.objectContaining({ gmailHistoryId: '550' })
+    );
+  });
+
+  it('retries failed Gmail ingestion_logs using rawPayload or re-fetching by externalId', async () => {
+    vi.stubEnv('ENCRYPTION_KEY', TEST_KEY);
+    const encrypted = encryptSecret('refresh-token-1', TEST_KEY);
+    const updateOwnerSettings = vi.fn(async () => {});
+    const extractJson = vi.fn(async () => sampleExtracted);
+    const ingestCandidate = vi.fn(async () => ({ action: 'created' as const }));
+
+    const fetchFn = makeGmailFetchMock({
+      profile: { status: 200, body: { historyId: '510' } },
+      'history?startHistoryId=400&historyTypes=messageAdded': {
+        status: 200,
+        body: { history: [] },
+      },
+      'messages/msg-refetch?format=full': {
+        status: 200,
+        body: {
+          id: 'msg-refetch',
+          threadId: 'thr-refetch',
+          labelIds: ['SENT'],
+          snippet: 'Applying for Frontend role',
+          payload: {
+            headers: [
+              { name: 'From', value: 'gaurav@gmail.com' },
+              { name: 'To', value: 'jobs@acme.io' },
+              { name: 'Subject', value: 'Application for Frontend' },
+            ],
+          },
+        },
+      },
+    });
+
+    const summary = await syncGmailForOwner({
+      getOwnerSettings: async () => ({
+        id: 1,
+        ownerEmail: 'gaurav@gmail.com',
+        encryptedGmailRefreshToken: encrypted,
+        gmailHistoryId: '400',
+        gmailTokenInvalid: false,
+      }),
+      updateOwnerSettings,
+      fetchFn,
+      extractJson: extractJson as unknown as GmailSyncDeps['extractJson'],
+      ingestCandidate,
+      ingestStore: {
+        findIngestionLog: async () => null,
+        upsertIngestionLog: async () => {},
+        listFailedLogs: async () => [
+          {
+            channel: 'gmail_inbox',
+            externalId: 'msg-from-payload',
+            rawPayload: {
+              id: 'msg-from-payload',
+              threadId: 'thr-payload',
+              subject: 'Interview invite from Linear',
+              from: 'recruiting@linear.app',
+              to: 'gaurav@gmail.com',
+              body: 'We would love to schedule an interview with you.',
+            },
+          },
+          {
+            channel: 'gmail_sent',
+            externalId: 'msg-refetch',
+            rawPayload: {
+              id: 'msg-refetch',
+              threadId: 'thr-refetch',
+              subject: 'Application for Frontend',
+            },
+          },
+        ],
+      },
+    });
+
+    expect(summary).toEqual({ inspected: 2, processed: 2, ignored: 0, failed: 0 });
+    expect(ingestCandidate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        channel: 'gmail_inbox',
+        externalId: 'msg-from-payload',
+        gmailThreadId: 'thr-payload',
       })
+    );
+    expect(ingestCandidate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        channel: 'gmail_sent',
+        externalId: 'msg-refetch',
+        gmailThreadId: 'thr-refetch',
+      })
+    );
+    expect(updateOwnerSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ gmailHistoryId: '510' })
     );
   });
 
@@ -412,11 +712,17 @@ describe('syncGmailForOwner', () => {
 
     const initialFetch = makeGmailFetchMock({
       profile: { status: 200, body: { historyId: '900' } },
-      'messages?q=newer_than%3A60d&maxResults=100': {
+      'messages?q=newer_than%3A60d%20-in%3Adrafts&maxResults=100': {
         status: 200,
         body: { messages: [] },
       },
     });
+
+    const noopIngestStore: GmailSyncDeps['ingestStore'] = {
+      findIngestionLog: async () => null,
+      upsertIngestionLog: async () => {},
+      listFailedLogs: async () => [],
+    };
 
     await syncGmailForOwner({
       getOwnerSettings: async () => ({
@@ -428,9 +734,10 @@ describe('syncGmailForOwner', () => {
       }),
       updateOwnerSettings: async () => {},
       fetchFn: initialFetch,
+      ingestStore: noopIngestStore,
     });
     expect(initialFetch).toHaveBeenCalledWith(
-      'https://gmail.googleapis.com/gmail/v1/users/me/messages?q=newer_than%3A60d&maxResults=100',
+      'https://gmail.googleapis.com/gmail/v1/users/me/messages?q=newer_than%3A60d%20-in%3Adrafts&maxResults=100',
       expect.anything()
     );
 
@@ -440,7 +747,7 @@ describe('syncGmailForOwner', () => {
         status: 404,
         body: { error: 'History id expired' },
       },
-      'messages?q=newer_than%3A2d&maxResults=100': {
+      'messages?q=newer_than%3A2d%20-in%3Adrafts&maxResults=100': {
         status: 200,
         body: { messages: [] },
       },
@@ -456,9 +763,10 @@ describe('syncGmailForOwner', () => {
       }),
       updateOwnerSettings: async () => {},
       fetchFn: expiredHistoryFetch,
+      ingestStore: noopIngestStore,
     });
     expect(expiredHistoryFetch).toHaveBeenCalledWith(
-      'https://gmail.googleapis.com/gmail/v1/users/me/messages?q=newer_than%3A2d&maxResults=100',
+      'https://gmail.googleapis.com/gmail/v1/users/me/messages?q=newer_than%3A2d%20-in%3Adrafts&maxResults=100',
       expect.anything()
     );
   });
@@ -484,7 +792,18 @@ describe('Gmail sync API routes', () => {
         : []
     );
     mockDbSelect.mockReturnValue({
-      from: vi.fn(() => ({ where: selectWhereMock })),
+      from: vi.fn((table) => {
+        if (table === ownerSettings) {
+          return { where: selectWhereMock };
+        }
+        return {
+          where: vi.fn(() => ({
+            orderBy: vi.fn(() => ({
+              limit: vi.fn(async () => []),
+            })),
+          })),
+        };
+      }),
     });
 
     return { setMock, setWhereMock };

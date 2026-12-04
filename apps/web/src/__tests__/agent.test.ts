@@ -154,6 +154,9 @@ describe('runAgentAction', () => {
       confidence: 0.95,
     });
 
+    vi.spyOn(drizzleIngestStore, 'runInTransaction').mockImplementation(async (fn) =>
+      fn(drizzleIngestStore)
+    );
     vi.spyOn(drizzleIngestStore, 'findIngestionLog').mockResolvedValue(null);
     vi.spyOn(drizzleIngestStore, 'listRecentApplications').mockResolvedValue([]);
     vi.spyOn(drizzleIngestStore, 'upsertCompany').mockResolvedValue({
@@ -486,9 +489,15 @@ describe('/api/applications & /api/applications/[id]', () => {
 });
 
 describe('/api/analytics & /api/review', () => {
-  it('GET /api/analytics computes KPIs, branchTree, monthlySeries, sourceRoi, and syncStatus', async () => {
+  it('GET /api/analytics computes KPIs, branchTree, monthlySeries, sourceRoi, reviewCount, and syncStatus', async () => {
     mockRequireOwnerSession.mockResolvedValue({ email: 'owner@example.com' });
-    vi.spyOn(drizzleIngestStore, 'listRecentApplications').mockResolvedValue([makeAppRecord()]);
+    vi.spyOn(drizzleIngestStore, 'listRecentApplications').mockResolvedValue([
+      makeAppRecord(),
+      makeAppRecord({
+        id: '33333333-3333-4333-8333-333333333333',
+        needsReview: true,
+      }),
+    ]);
     mockDbSelect.mockReturnValueOnce({
       from: vi.fn().mockReturnValue({
         where: vi.fn().mockResolvedValue([
@@ -511,6 +520,7 @@ describe('/api/analytics & /api/review', () => {
     const json = await res.json();
     expect(json.dimensions).toEqual(['source', 'company']);
     expect(json.kpis.monthlyTarget).toBe(45);
+    expect(json.reviewCount).toBe(1);
     expect(json.syncStatus.gmailConnected).toBe(true);
     expect(json.branchTree[0].dimension).toBe('source');
   });

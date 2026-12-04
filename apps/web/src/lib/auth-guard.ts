@@ -11,3 +11,19 @@ export function isAllowedOwnerEmail(
   if (!normalizedEmail || !normalizedAllowed) return false;
   return normalizedEmail === normalizedAllowed;
 }
+
+/**
+ * Verifies Google OAuth sign-in requires a verified email matching `ALLOWED_OWNER_EMAIL`.
+ */
+export function canOwnerSignIn({
+  email,
+  emailVerified,
+  allowedEmail,
+}: {
+  email: string | null | undefined;
+  emailVerified: unknown;
+  allowedEmail: string | undefined;
+}): boolean {
+  if (emailVerified !== true) return false;
+  return isAllowedOwnerEmail(email, allowedEmail);
+}

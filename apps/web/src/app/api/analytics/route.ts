@@ -41,6 +41,7 @@ export async function GET(req: Request) {
     monthlySeries: computeMonthlySeries(apps),
     sourceRoi: computeSourceRoi(apps),
     dimensions,
+    reviewCount: apps.filter((a) => a.needsReview).length,
     syncStatus: {
       gmailConnected: Boolean(settings?.encryptedGmailRefreshToken),
       gmailTokenInvalid: settings?.gmailTokenInvalid ?? false,

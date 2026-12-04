@@ -1,8 +1,10 @@
 'use client';
 
 import type { BranchDimension, BranchTreeNode } from '@job-tracker/core';
-import { RefreshCw, Sparkles } from 'lucide-react';
+import { LogOut, RefreshCw, Sparkles } from 'lucide-react';
+import { signOut } from 'next-auth/react';
 import { useCallback, useEffect, useState } from 'react';
+import { formatApiError } from '@/lib/format-error';
 import { AgentCaptureDrawer } from './agent-capture-drawer';
 import { ApplicationDrawer } from './application-drawer';
 import { BranchExplorer } from './branch-explorer';
@@ -15,6 +17,7 @@ interface AnalyticsResponse {
   branchTree: BranchTreeNode[];
   monthlySeries: MonthlySeriesItem[];
   sourceRoi: SourceRoiItem[];
+  reviewCount: number;
   syncStatus: {
     gmailConnected: boolean;
     gmailTokenInvalid: boolean;
@@ -25,6 +28,7 @@ interface AnalyticsResponse {
 export function DashboardShell({ ownerEmail }: { ownerEmail: string }) {
   const [dims, setDims] = useState<BranchDimension[]>(['appliedMonth', 'roleCategory', 'company']);
   const [data, setData] = useState<AnalyticsResponse | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null);
@@ -32,8 +36,18 @@ export function DashboardShell({ ownerEmail }: { ownerEmail: string }) {
   const [reviewOpen, setReviewOpen] = useState(false);
 
   const loadAnalytics = useCallback(async (dimensions: BranchDimension[]) => {
-    const res = await fetch(`/api/analytics?dimensions=${dimensions.join(',')}`);
-    if (res.ok) setData(await res.json());
+    setLoadError(null);
+    try {
+      const res = await fetch(`/api/analytics?dimensions=${dimensions.join(',')}`);
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        setLoadError(formatApiError(body?.error, `Failed to load analytics (${res.status})`));
+        return;
+      }
+      setData(await res.json());
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Failed to load analytics');
+    }
   }, []);
 
   useEffect(() => {
@@ -47,7 +61,7 @@ export function DashboardShell({ ownerEmail }: { ownerEmail: string }) {
       const res = await fetch('/api/sync/gmail', { method: 'POST' });
       if (!res.ok) {
         const body = await res.json().catch(() => null);
-        setSyncError(body?.error || 'Gmail sync failed');
+        setSyncError(formatApiError(body?.error, 'Gmail sync failed'));
       }
       await loadAnalytics(dims);
     } catch (err) {
@@ -71,7 +85,7 @@ export function DashboardShell({ ownerEmail }: { ownerEmail: string }) {
             onClick={() => setReviewOpen(true)}
             className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
           >
-            Review Queue
+            Review Queue ({data?.reviewCount ?? 0})
           </button>
           <button
             type="button"
@@ -89,6 +103,13 @@ export function DashboardShell({ ownerEmail }: { ownerEmail: string }) {
           >
             <Sparkles className="h-3.5 w-3.5" /> Quick Add / Ask Agent
           </button>
+          <button
+            type="button"
+            onClick={() => void signOut()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+          >
+            <LogOut className="h-3.5 w-3.5" /> Sign Out
+          </button>
         </div>
       </header>
 
@@ -96,6 +117,12 @@ export function DashboardShell({ ownerEmail }: { ownerEmail: string }) {
         <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 p-3 text-sm text-amber-200">
           Your Gmail refresh token expired or was revoked. Sign out and sign back in with Google to
           reconnect Gmail sync.
+        </div>
+      )}
+
+      {loadError && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 p-3 text-sm text-rose-200">
+          {loadError}
         </div>
       )}
 

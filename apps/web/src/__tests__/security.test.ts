@@ -1,6 +1,8 @@
+import { NextRequest } from 'next/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { decryptSecret, encryptSecret, verifyBearerToken } from '../lib/crypto';
 import { assertSafePublicUrl, fetchReadablePageText } from '../lib/ssrf';
+import { config as middlewareConfig, middleware } from '../middleware';
 
 const TEST_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -42,8 +44,42 @@ describe('SSRF guard', () => {
     expect(() => assertSafePublicUrl('http://169.254.169.254/latest/meta-data/')).toThrow();
     expect(() => assertSafePublicUrl('http://10.0.0.5/internal')).toThrow();
     expect(() => assertSafePublicUrl('http://[::1]:8080/')).toThrow();
+    expect(() => assertSafePublicUrl('http://[::]/')).toThrow();
+    expect(() => assertSafePublicUrl('http://[::ffff:127.0.0.1]/')).toThrow();
+    expect(() => assertSafePublicUrl('http://[fd00::1]/')).toThrow();
+    expect(() => assertSafePublicUrl('http://[fc12::1]/')).toThrow();
+    expect(() => assertSafePublicUrl('http://[fe90::1]/')).toThrow();
     expect(() => assertSafePublicUrl('http://metadata.internal/')).toThrow();
     expect(() => assertSafePublicUrl('file:///etc/passwd')).toThrow();
+  });
+
+  it('cancels response bodies on 3xx redirects and non-OK responses', async () => {
+    const redirectCancel = vi.fn().mockResolvedValue(undefined);
+    const forbiddenCancel = vi.fn().mockResolvedValue(undefined);
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: 302,
+        ok: false,
+        headers: new Headers({ location: 'https://jobs.example.com/final' }),
+        body: { cancel: redirectCancel },
+      })
+      .mockResolvedValueOnce({
+        status: 403,
+        ok: false,
+        headers: new Headers(),
+        body: { cancel: forbiddenCancel },
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await fetchReadablePageText('https://example.com/job');
+    expect(result).toEqual({
+      ok: false,
+      blocked: true,
+      reason: 'Site returned HTTP 403 (login wall or bot protection)',
+    });
+    expect(redirectCancel).toHaveBeenCalledTimes(1);
+    expect(forbiddenCancel).toHaveBeenCalledTimes(1);
   });
 
   it('blocks redirects to private hosts in fetchReadablePageText', async () => {
@@ -81,5 +117,48 @@ describe('SSRF guard', () => {
       title: 'Senior Engineer - Acme',
       text: longDescription,
     });
+  });
+});
+
+describe('CORS middleware', () => {
+  it('matches capture and applications API routes', () => {
+    expect(middlewareConfig.matcher).toEqual(['/api/ingest/capture', '/api/applications/:path*']);
+  });
+
+  it('handles OPTIONS preflight and reflects moz-extension:// origins only', () => {
+    const allowedPreflight = middleware(
+      new NextRequest('http://localhost:3000/api/ingest/capture', {
+        method: 'OPTIONS',
+        headers: { origin: 'moz-extension://12345678-1234-1234-1234-123456789abc' },
+      })
+    );
+    expect(allowedPreflight.status).toBe(204);
+    expect(allowedPreflight.headers.get('Access-Control-Allow-Origin')).toBe(
+      'moz-extension://12345678-1234-1234-1234-123456789abc'
+    );
+    expect(allowedPreflight.headers.get('Access-Control-Allow-Methods')).toBe(
+      'GET, POST, PATCH, DELETE, OPTIONS'
+    );
+    expect(allowedPreflight.headers.get('Access-Control-Allow-Headers')).toBe(
+      'Content-Type, Authorization'
+    );
+
+    const allowedPatch = middleware(
+      new NextRequest('http://localhost:3000/api/applications/123', {
+        method: 'PATCH',
+        headers: { origin: 'moz-extension://abcdef-123' },
+      })
+    );
+    expect(allowedPatch.headers.get('Access-Control-Allow-Origin')).toBe(
+      'moz-extension://abcdef-123'
+    );
+
+    const blockedOrigin = middleware(
+      new NextRequest('http://localhost:3000/api/ingest/capture', {
+        method: 'OPTIONS',
+        headers: { origin: 'https://evil.example.com' },
+      })
+    );
+    expect(blockedOrigin.headers.get('Access-Control-Allow-Origin')).toBeNull();
   });
 });
