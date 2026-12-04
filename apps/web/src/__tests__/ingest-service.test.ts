@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ExtractedApplicationSchema, type ApplicationRecord, type ExtractedApplication, type IngestChannel, type IngestStatus } from '@job-tracker/core';
 import { POST as capturePost } from '../app/api/ingest/capture/route';
-import { processIngestCandidate, type IngestStore } from '../lib/ingest-service';
+import { drizzleIngestStore, processIngestCandidate, type IngestStore } from '../lib/ingest-service';
 import { extractStructuredJson } from '../lib/llm';
 
 function makeMemoryStore(
@@ -96,6 +96,7 @@ function makeMemoryStore(
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
@@ -389,5 +390,168 @@ describe('POST /api/ingest/capture', () => {
     });
     const res = await capturePost(req);
     expect(res.status).toBe(400);
+  });
+
+  it('returns 200 on valid capture, applies hints.source override, uses canonUrl as externalId, and skips LLM on duplicate URL', async () => {
+    vi.stubEnv('INGEST_API_KEY', 'secret-token');
+    vi.stubEnv('LLM_PROVIDER', 'gemini');
+    vi.stubEnv('LLM_API_KEY', 'test-gemini-key');
+
+    const memStore = makeMemoryStore();
+    vi.spyOn(drizzleIngestStore, 'findIngestionLog').mockImplementation((c, e) => memStore.findIngestionLog(c, e));
+    const upsertLogSpy = vi.spyOn(drizzleIngestStore, 'upsertIngestionLog').mockImplementation((entry) => memStore.upsertIngestionLog(entry));
+    vi.spyOn(drizzleIngestStore, 'listRecentApplications').mockImplementation(() => memStore.listRecentApplications());
+    vi.spyOn(drizzleIngestStore, 'upsertCompany').mockImplementation((c) => memStore.upsertCompany(c));
+    vi.spyOn(drizzleIngestStore, 'createApplication').mockImplementation((a) => memStore.createApplication(a));
+    vi.spyOn(drizzleIngestStore, 'updateApplication').mockImplementation((id, p) => memStore.updateApplication(id, p));
+    vi.spyOn(drizzleIngestStore, 'addEvent').mockImplementation((ev) => memStore.addEvent(ev));
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    isJobRelated: true,
+                    intent: 'new_application',
+                    companyName: 'Vercel',
+                    companyDomain: 'vercel.com',
+                    roleTitle: 'Senior Frontend Engineer',
+                    roleCategory: 'frontend',
+                    source: 'other',
+                    statusUpdate: 'applied',
+                    eventType: 'applied',
+                    summary: 'Captured JD',
+                    jdSummary: null,
+                    confidence: 0.95,
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const payload = {
+      url: 'https://www.linkedin.com/jobs/view/999/?trk=abc',
+      pageTitle: 'Senior Frontend Engineer | Vercel',
+      rawText: 'We are hiring a Senior Frontend Engineer at Vercel.',
+      hints: { source: 'linkedin' as const },
+    };
+
+    const firstRes = await capturePost(
+      new Request('http://localhost/api/ingest/capture', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer secret-token' },
+        body: JSON.stringify(payload),
+      })
+    );
+    expect(firstRes.status).toBe(200);
+    const firstJson = await firstRes.json();
+    expect(firstJson.action).toBe('created');
+    expect(firstJson.application.source).toBe('linkedin');
+    expect(firstJson.application.jobUrl).toBe('https://www.linkedin.com/jobs/view/999/');
+    expect(upsertLogSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        channel: 'firefox_ext',
+        externalId: 'https://www.linkedin.com/jobs/view/999/',
+        status: 'processed',
+      })
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const dupRes = await capturePost(
+      new Request('http://localhost/api/ingest/capture', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer secret-token' },
+        body: JSON.stringify(payload),
+      })
+    );
+    expect(dupRes.status).toBe(200);
+    const dupJson = await dupRes.json();
+    expect(dupJson).toEqual({ action: 'duplicate_ignored' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns 500 and persists failed ingestion log with rawPayload when extraction fails', async () => {
+    vi.stubEnv('INGEST_API_KEY', 'secret-token');
+    vi.stubEnv('LLM_PROVIDER', 'gemini');
+    vi.stubEnv('LLM_API_KEY', 'test-gemini-key');
+
+    vi.spyOn(drizzleIngestStore, 'findIngestionLog').mockResolvedValue(null);
+    const upsertLogSpy = vi.spyOn(drizzleIngestStore, 'upsertIngestionLog').mockResolvedValue(undefined);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 502,
+        text: async () => 'Bad Gateway',
+      })
+    );
+
+    const payload = {
+      url: 'https://www.linkedin.com/jobs/view/999/?trk=abc',
+      pageTitle: 'Role',
+      rawText: 'Some job description text.',
+    };
+
+    const res = await capturePost(
+      new Request('http://localhost/api/ingest/capture', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer secret-token' },
+        body: JSON.stringify(payload),
+      })
+    );
+
+    expect(res.status).toBe(500);
+    expect(upsertLogSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        channel: 'firefox_ext',
+        externalId: 'https://www.linkedin.com/jobs/view/999/',
+        status: 'failed',
+        errorMessage: expect.stringContaining('502'),
+        rawPayload: expect.objectContaining({
+          url: payload.url,
+          rawText: payload.rawText,
+        }),
+      })
+    );
+  });
+
+  it('still returns 500 JSON when failure logging itself throws', async () => {
+    vi.stubEnv('INGEST_API_KEY', 'secret-token');
+    vi.stubEnv('LLM_PROVIDER', 'gemini');
+    vi.stubEnv('LLM_API_KEY', 'test-gemini-key');
+
+    vi.spyOn(drizzleIngestStore, 'findIngestionLog').mockResolvedValue(null);
+    vi.spyOn(drizzleIngestStore, 'upsertIngestionLog').mockRejectedValue(new Error('DB down'));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 500,
+        text: async () => 'LLM failure',
+      })
+    );
+
+    const res = await capturePost(
+      new Request('http://localhost/api/ingest/capture', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer secret-token' },
+        body: JSON.stringify({
+          url: 'https://example.com/jobs/1',
+          rawText: 'Some job description text.',
+        }),
+      })
+    );
+
+    expect(res.status).toBe(500);
+    const body = await res.json();
+    expect(body.error).toContain('500');
   });
 });

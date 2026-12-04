@@ -7,7 +7,7 @@ import {
 } from '@job-tracker/core';
 import { NextResponse } from 'next/server';
 import { verifyBearerToken } from '@/lib/crypto';
-import { processIngestCandidate } from '@/lib/ingest-service';
+import { drizzleIngestStore, processIngestCandidate } from '@/lib/ingest-service';
 import { extractStructuredJson } from '@/lib/llm';
 
 /**
@@ -28,6 +28,11 @@ export async function POST(req: Request) {
   const canonUrl = canonicalizeJobUrl(payload.url);
 
   try {
+    const existingLog = await drizzleIngestStore.findIngestionLog('firefox_ext', canonUrl);
+    if (existingLog && existingLog.status !== 'failed') {
+      return NextResponse.json({ action: 'duplicate_ignored' });
+    }
+
     const promptInput = [
       buildJdPromptInput(canonUrl, payload.pageTitle, payload.rawText),
       payload.hints ? `DOM Hints: ${JSON.stringify(payload.hints)}` : '',
@@ -56,9 +61,18 @@ export async function POST(req: Request) {
 
     return NextResponse.json(result);
   } catch (err) {
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Capture failed' },
-      { status: 500 }
-    );
+    const errorMessage = err instanceof Error ? err.message : 'Capture failed';
+    try {
+      await drizzleIngestStore.upsertIngestionLog({
+        channel: 'firefox_ext',
+        externalId: canonUrl,
+        status: 'failed',
+        errorMessage,
+        rawPayload: payload,
+      });
+    } catch {
+      // Best-effort failure logging so a DB error never masks the HTTP 500 response.
+    }
+    return NextResponse.json({ error: errorMessage }, { status: 500 });
   }
 }
