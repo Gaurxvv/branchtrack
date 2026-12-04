@@ -111,7 +111,10 @@ export function findMatchingApplication(
     ) {
       return { match: app, reason: 'company_role_window', needsReview: false };
     }
+  }
 
+  for (const app of sameCompany) {
+    const diffDays = Math.abs(candidate.occurredAt.getTime() - app.appliedAt.getTime()) / MS_PER_DAY;
     if (diffDays <= 3 && (GENERIC_ROLES.has(normRole) || GENERIC_ROLES.has(app.normalizedRole))) {
       return { match: app, reason: 'generic_outreach_window', needsReview: true };
     }

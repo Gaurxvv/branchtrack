@@ -166,4 +166,35 @@ describe('findMatchingApplication', () => {
     expect(res.reason).toBe('none');
     expect(res.needsReview).toBe(false);
   });
+
+  it('prefers an older exact role match over a newer generic outreach record at the same company', () => {
+    const newerGeneric: ApplicationRecord = {
+      ...baseRecord,
+      id: 'app-generic-newer',
+      roleTitle: 'Cold Outreach',
+      normalizedRole: 'cold outreach',
+      source: 'email_outreach',
+      appliedAt: new Date('2026-12-03T10:00:00Z'),
+    };
+    const olderExact: ApplicationRecord = {
+      ...baseRecord,
+      id: 'app-exact-older',
+      roleTitle: 'Senior Frontend Engineer',
+      normalizedRole: 'senior frontend engineer',
+      appliedAt: new Date('2026-11-25T10:00:00Z'),
+    };
+
+    const res = findMatchingApplication(
+      {
+        companyName: 'Linear',
+        roleTitle: 'Senior Frontend Engineer',
+        occurredAt: new Date('2026-12-04T10:00:00Z'),
+      },
+      [newerGeneric, olderExact]
+    );
+
+    expect(res.match?.id).toBe('app-exact-older');
+    expect(res.reason).toBe('company_role_window');
+    expect(res.needsReview).toBe(false);
+  });
 });
