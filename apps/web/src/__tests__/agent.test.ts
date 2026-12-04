@@ -6,6 +6,7 @@ const {
   mockDbInsert,
   mockDbUpdate,
   mockDbDelete,
+  mockDbTransaction,
   mockRequireOwnerSession,
   mockFetchReadablePageText,
   mockExtractStructuredJson,
@@ -14,6 +15,7 @@ const {
   mockDbInsert: vi.fn(),
   mockDbUpdate: vi.fn(),
   mockDbDelete: vi.fn(),
+  mockDbTransaction: vi.fn(),
   mockRequireOwnerSession: vi.fn(),
   mockFetchReadablePageText: vi.fn(),
   mockExtractStructuredJson: vi.fn(),
@@ -25,6 +27,7 @@ vi.mock('@/db', () => ({
     insert: mockDbInsert,
     update: mockDbUpdate,
     delete: mockDbDelete,
+    transaction: mockDbTransaction,
   },
 }));
 
@@ -77,6 +80,7 @@ afterEach(() => {
   mockDbInsert.mockReset();
   mockDbUpdate.mockReset();
   mockDbDelete.mockReset();
+  mockDbTransaction.mockReset();
   mockRequireOwnerSession.mockReset();
   mockFetchReadablePageText.mockReset();
   mockExtractStructuredJson.mockReset();
@@ -369,8 +373,71 @@ describe('/api/applications & /api/applications/[id]', () => {
     expect(res.status).toBe(401);
   });
 
+  it('GET / PATCH / DELETE / POST events reject non-UUID id with 400', async () => {
+    mockRequireOwnerSession.mockResolvedValue({ email: 'owner@example.com' });
+
+    const getRes = await appDetailGet(new Request('http://localhost/api/applications/not-a-uuid'), {
+      params: Promise.resolve({ id: 'not-a-uuid' }),
+    });
+    expect(getRes.status).toBe(400);
+
+    const patchRes = await appDetailPatch(
+      new Request('http://localhost/api/applications/not-a-uuid', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ currentStatus: 'interview' }),
+      }),
+      { params: Promise.resolve({ id: 'not-a-uuid' }) }
+    );
+    expect(patchRes.status).toBe(400);
+
+    const deleteRes = await appDetailDelete(
+      new Request('http://localhost/api/applications/not-a-uuid'),
+      { params: Promise.resolve({ id: 'not-a-uuid' }) }
+    );
+    expect(deleteRes.status).toBe(400);
+
+    const eventRes = await appEventsPost(
+      new Request('http://localhost/api/applications/not-a-uuid/events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ summary: 'Followed up' }),
+      }),
+      { params: Promise.resolve({ id: 'not-a-uuid' }) }
+    );
+    expect(eventRes.status).toBe(400);
+    expect(mockDbSelect).not.toHaveBeenCalled();
+    expect(mockDbUpdate).not.toHaveBeenCalled();
+    expect(mockDbDelete).not.toHaveBeenCalled();
+    expect(mockDbInsert).not.toHaveBeenCalled();
+  });
+
+  it('POST /api/applications/[id]/events returns 404 when parent application does not exist', async () => {
+    mockRequireOwnerSession.mockResolvedValue({ email: 'owner@example.com' });
+    const missingId = '33333333-3333-4333-8333-333333333333';
+
+    mockDbSelect.mockReturnValueOnce({
+      from: vi.fn().mockReturnValue({
+        where: vi.fn().mockResolvedValue([]),
+      }),
+    });
+
+    const evRes = await appEventsPost(
+      new Request(`http://localhost/api/applications/${missingId}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ summary: 'Followed up' }),
+      }),
+      { params: Promise.resolve({ id: missingId }) }
+    );
+    expect(evRes.status).toBe(404);
+    expect(mockDbInsert).not.toHaveBeenCalled();
+  });
+
   it('GET / DELETE / POST events on /api/applications/[id] work for owner session', async () => {
     mockRequireOwnerSession.mockResolvedValue({ email: 'owner@example.com' });
+    const appId = '11111111-1111-4111-8111-111111111111';
+    const missingId = '33333333-3333-4333-8333-333333333333';
 
     // GET 404 when missing
     mockDbSelect.mockReturnValueOnce({
@@ -380,32 +447,39 @@ describe('/api/applications & /api/applications/[id]', () => {
         }),
       }),
     });
-    const notFoundRes = await appDetailGet(new Request('http://localhost/api/applications/missing'), {
-      params: Promise.resolve({ id: 'missing' }),
-    });
+    const notFoundRes = await appDetailGet(
+      new Request(`http://localhost/api/applications/${missingId}`),
+      { params: Promise.resolve({ id: missingId }) }
+    );
     expect(notFoundRes.status).toBe(404);
 
-    // POST /events returns 201
+    // POST /events verifies parent exists then returns 201
+    mockDbSelect.mockReturnValueOnce({
+      from: vi.fn().mockReturnValue({
+        where: vi.fn().mockResolvedValue([{ id: appId }]),
+      }),
+    });
     mockDbInsert.mockReturnValueOnce({
       values: vi.fn().mockReturnValue({
         returning: vi.fn().mockResolvedValue([{ id: 'ev-1', eventType: 'note', summary: 'Followed up' }]),
       }),
     });
     const evRes = await appEventsPost(
-      new Request('http://localhost/api/applications/app-1/events', {
+      new Request(`http://localhost/api/applications/${appId}/events`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ summary: 'Followed up' }),
       }),
-      { params: Promise.resolve({ id: 'app-1' }) }
+      { params: Promise.resolve({ id: appId }) }
     );
     expect(evRes.status).toBe(201);
 
     // DELETE returns { deleted: true }
     mockDbDelete.mockReturnValueOnce({ where: vi.fn().mockResolvedValue(undefined) });
-    const delRes = await appDetailDelete(new Request('http://localhost/api/applications/app-1'), {
-      params: Promise.resolve({ id: 'app-1' }),
-    });
+    const delRes = await appDetailDelete(
+      new Request(`http://localhost/api/applications/${appId}`),
+      { params: Promise.resolve({ id: appId }) }
+    );
     expect(delRes.status).toBe(200);
     expect(await delRes.json()).toEqual({ deleted: true });
   });
@@ -483,5 +557,72 @@ describe('/api/analytics & /api/review', () => {
     );
     expect(confirmRes.status).toBe(200);
     expect(setMock).toHaveBeenCalledWith(expect.objectContaining({ needsReview: false }));
+  });
+
+  it('POST /api/review merge checks target existence and runs transactionally', async () => {
+    mockRequireOwnerSession.mockResolvedValue({ email: 'owner@example.com' });
+    const sourceId = '11111111-1111-4111-8111-111111111111';
+    const targetId = '22222222-2222-4222-8222-222222222222';
+
+    // Missing target returns 404 without mutating events or deleting source
+    const txUpdateMissing = vi.fn();
+    const txDeleteMissing = vi.fn();
+    mockDbTransaction.mockImplementationOnce(async (cb) =>
+      cb({
+        select: vi.fn().mockReturnValue({
+          from: vi.fn().mockReturnValue({
+            where: vi.fn().mockResolvedValue([]),
+          }),
+        }),
+        update: txUpdateMissing,
+        delete: txDeleteMissing,
+      })
+    );
+
+    const missingTargetRes = await reviewPost(
+      new Request('http://localhost/api/review', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          applicationId: sourceId,
+          action: 'merge',
+          mergeIntoId: targetId,
+        }),
+      })
+    );
+    expect(missingTargetRes.status).toBe(404);
+    expect(txUpdateMissing).not.toHaveBeenCalled();
+    expect(txDeleteMissing).not.toHaveBeenCalled();
+
+    // Valid target moves events and deletes source inside transaction
+    const txSetMock = vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue(undefined) });
+    const txDeleteWhereMock = vi.fn().mockResolvedValue(undefined);
+    mockDbTransaction.mockImplementationOnce(async (cb) =>
+      cb({
+        select: vi.fn().mockReturnValue({
+          from: vi.fn().mockReturnValue({
+            where: vi.fn().mockResolvedValue([{ id: targetId }]),
+          }),
+        }),
+        update: vi.fn().mockReturnValue({ set: txSetMock }),
+        delete: vi.fn().mockReturnValue({ where: txDeleteWhereMock }),
+      })
+    );
+
+    const mergeRes = await reviewPost(
+      new Request('http://localhost/api/review', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          applicationId: sourceId,
+          action: 'merge',
+          mergeIntoId: targetId,
+        }),
+      })
+    );
+    expect(mergeRes.status).toBe(200);
+    expect(await mergeRes.json()).toEqual({ ok: true });
+    expect(txSetMock).toHaveBeenCalledWith({ applicationId: targetId });
+    expect(txDeleteWhereMock).toHaveBeenCalledTimes(1);
   });
 });

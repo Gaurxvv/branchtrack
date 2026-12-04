@@ -7,6 +7,8 @@ import { applicationEvents, applications, companies } from '@/db/schema';
 import { requireOwnerSession } from '@/lib/auth';
 import { verifyBearerToken } from '@/lib/crypto';
 
+const UuidSchema = z.string().uuid();
+
 const PatchSchema = z.object({
   currentStatus: ApplicationStatusSchema.optional(),
   roleCategory: RoleCategorySchema.optional(),
@@ -20,6 +22,9 @@ export async function GET(_: Request, context: { params: Promise<{ id: string }>
   if (!owner) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
   const { id } = await context.params;
+  if (!UuidSchema.safeParse(id).success) {
+    return NextResponse.json({ error: 'Invalid application ID' }, { status: 400 });
+  }
   const [app] = await db
     .select({
       id: applications.id,
@@ -60,6 +65,10 @@ export async function PATCH(req: Request, context: { params: Promise<{ id: strin
   }
 
   const { id } = await context.params;
+  if (!UuidSchema.safeParse(id).success) {
+    return NextResponse.json({ error: 'Invalid application ID' }, { status: 400 });
+  }
+
   const body = await req.json().catch(() => null);
   const parsed = PatchSchema.safeParse(body);
   if (!parsed.success) {
@@ -99,6 +108,10 @@ export async function DELETE(_: Request, context: { params: Promise<{ id: string
   if (!owner) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
   const { id } = await context.params;
+  if (!UuidSchema.safeParse(id).success) {
+    return NextResponse.json({ error: 'Invalid application ID' }, { status: 400 });
+  }
+
   await db.delete(applications).where(eq(applications.id, id));
   return NextResponse.json({ deleted: true });
 }

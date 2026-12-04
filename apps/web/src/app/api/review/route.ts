@@ -63,11 +63,24 @@ export async function POST(req: Request) {
   } else if (action === 'dismiss') {
     await db.delete(applications).where(eq(applications.id, applicationId));
   } else if (action === 'merge' && mergeIntoId) {
-    await db
-      .update(applicationEvents)
-      .set({ applicationId: mergeIntoId })
-      .where(eq(applicationEvents.applicationId, applicationId));
-    await db.delete(applications).where(eq(applications.id, applicationId));
+    const merged = await db.transaction(async (tx) => {
+      const [target] = await tx
+        .select({ id: applications.id })
+        .from(applications)
+        .where(eq(applications.id, mergeIntoId));
+      if (!target) return false;
+
+      await tx
+        .update(applicationEvents)
+        .set({ applicationId: mergeIntoId })
+        .where(eq(applicationEvents.applicationId, applicationId));
+      await tx.delete(applications).where(eq(applications.id, applicationId));
+      return true;
+    });
+
+    if (!merged) {
+      return NextResponse.json({ error: 'Target application not found' }, { status: 404 });
+    }
   }
 
   return NextResponse.json({ ok: true });
