@@ -6,6 +6,7 @@ export default defineConfig({
     name: 'BranchTrack Job Clipper',
     version: '0.1.0',
     permissions: ['activeTab', 'storage'],
+    host_permissions: ['https://*/*', 'http://localhost/*', 'http://127.0.0.1/*'],
     commands: {
       'capture-job': {
         suggested_key: { default: 'Alt+Shift+J' },
