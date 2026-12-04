@@ -9,6 +9,7 @@ import {
 import { ExternalLink, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { formatApiError } from '@/lib/format-error';
+import { formatDateTimeUtc } from '@/lib/format-date';
 
 export interface ApplicationDetail {
   id: string;
@@ -19,6 +20,7 @@ export interface ApplicationDetail {
   appliedMonth: string;
   currentStatus: ApplicationStatus;
   jobUrl: string | null;
+  jdRaw?: string | null;
   jdSummary: { summary: string; skills: string[]; location: string | null } | null;
 }
 
@@ -53,6 +55,9 @@ export function ApplicationDrawerContent({
   onAddNote: (e: React.FormEvent) => void;
   onClose: () => void;
 }) {
+  const [showJd, setShowJd] = useState(false);
+  const hasFullJd = Boolean(app?.jdRaw) && app?.source !== 'email_outreach';
+
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/60">
       <div className="h-full w-full max-w-lg overflow-y-auto border-l border-zinc-800 bg-zinc-950 p-6">
@@ -150,6 +155,24 @@ export function ApplicationDrawerContent({
               </div>
             )}
 
+            {hasFullJd && (
+              <div className="mt-5">
+                <button
+                  type="button"
+                  onClick={() => setShowJd((prev) => !prev)}
+                  aria-expanded={showJd}
+                  className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+                >
+                  {showJd ? 'Hide full JD' : 'View full JD'}
+                </button>
+                {showJd && (
+                  <div className="mt-3 max-h-72 overflow-y-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 text-sm text-zinc-300">
+                    {app.jdRaw}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="mt-6">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
                 Stage Branch Timeline
@@ -159,7 +182,7 @@ export function ApplicationDrawerContent({
                   <li key={ev.id} className="relative">
                     <span className="absolute -left-[21px] top-1.5 h-2.5 w-2.5 rounded-full bg-emerald-500" />
                     <div className="text-xs text-zinc-400">
-                      {new Date(ev.occurredAt).toLocaleString()} · {ev.channel} · {ev.eventType}
+                      {formatDateTimeUtc(ev.occurredAt)} · {ev.channel} · {ev.eventType}
                     </div>
                     <div className="mt-0.5 text-sm text-zinc-200">{ev.summary}</div>
                   </li>

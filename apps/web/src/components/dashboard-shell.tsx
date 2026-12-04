@@ -7,15 +7,15 @@ import { useCallback, useEffect, useState } from 'react';
 import { formatApiError } from '@/lib/format-error';
 import { AgentCaptureDrawer } from './agent-capture-drawer';
 import { ApplicationDrawer } from './application-drawer';
-import { BranchExplorer } from './branch-explorer';
 import { KpiStrip, type KpiSummary } from './kpi-strip';
-import { MonthlyCharts, type MonthlySeriesItem, type SourceRoiItem } from './monthly-charts';
+import { ApplicationsList } from '@/components/ApplicationsList';
+import type { ApplicationRow } from '@/components/ApplicationsList';
+import { SourceEffectiveness, type SourceRoiItem } from './source-effectiveness';
 import { ReviewQueueDrawer } from './review-queue-drawer';
 
 interface AnalyticsResponse {
   kpis: KpiSummary;
   branchTree: BranchTreeNode[];
-  monthlySeries: MonthlySeriesItem[];
   sourceRoi: SourceRoiItem[];
   reviewCount: number;
   syncStatus: {
@@ -34,6 +34,8 @@ export function DashboardShell({ ownerEmail }: { ownerEmail: string }) {
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null);
   const [agentOpen, setAgentOpen] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
+  const [applications, setApplications] = useState<ApplicationRow[]>([]);
+  const [appsError, setAppsError] = useState<string | null>(null);
 
   const loadAnalytics = useCallback(async (dimensions: BranchDimension[]) => {
     setLoadError(null);
@@ -50,9 +52,50 @@ export function DashboardShell({ ownerEmail }: { ownerEmail: string }) {
     }
   }, []);
 
+  const loadApplications = useCallback(async () => {
+    setAppsError(null);
+    try {
+      const res = await fetch('/api/applications');
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        setAppsError(formatApiError(body?.error, `Failed to load applications (${res.status})`));
+        return;
+      }
+      const body = (await res.json()) as {
+        applications?: Array<{
+          id: string;
+          companyName: string;
+          roleTitle: string;
+          appliedAt: string;
+          source: string;
+          jobUrl: string | null;
+          gmailThreadId: string | null;
+        }>;
+      };
+      setApplications(
+        (body.applications ?? []).map((row) => ({
+          id: row.id,
+          companyName: row.companyName,
+          roleTitle: row.roleTitle,
+          appliedAt: row.appliedAt,
+          source: row.source,
+          jobUrl: row.jobUrl ?? null,
+          gmailThreadId: row.gmailThreadId ?? null,
+        }))
+      );
+    } catch (err) {
+      setAppsError(err instanceof Error ? err.message : 'Failed to load applications');
+    }
+  }, []);
+
   useEffect(() => {
     void loadAnalytics(dims);
-  }, [dims, loadAnalytics]);
+    void loadApplications();
+  }, [dims, loadAnalytics, loadApplications]);
+
+  const refreshAll = useCallback(async () => {
+    await Promise.all([loadAnalytics(dims), loadApplications()]);
+  }, [dims, loadAnalytics, loadApplications]);
 
   async function syncGmail() {
     setSyncing(true);
@@ -63,7 +106,7 @@ export function DashboardShell({ ownerEmail }: { ownerEmail: string }) {
         const body = await res.json().catch(() => null);
         setSyncError(formatApiError(body?.error, 'Gmail sync failed'));
       }
-      await loadAnalytics(dims);
+      await refreshAll();
     } catch (err) {
       setSyncError(err instanceof Error ? err.message : 'Gmail sync failed');
     } finally {
@@ -132,33 +175,30 @@ export function DashboardShell({ ownerEmail }: { ownerEmail: string }) {
         </div>
       )}
 
-      {data && (
-        <>
-          <KpiStrip kpis={data.kpis} />
-          <BranchExplorer
-            tree={data.branchTree}
-            activeDims={dims}
-            onChangeDims={setDims}
-            onSelectApp={setSelectedAppId}
-          />
-          <MonthlyCharts monthlySeries={data.monthlySeries} sourceRoi={data.sourceRoi} />
-        </>
+      {appsError && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 p-3 text-sm text-rose-200">
+          {appsError}
+        </div>
       )}
+
+      {data && <KpiStrip kpis={data.kpis} />}
+      <ApplicationsList applications={applications} onSelect={setSelectedAppId} />
+      {data && <SourceEffectiveness sourceRoi={data.sourceRoi} />}
 
       <ApplicationDrawer
         applicationId={selectedAppId}
         onClose={() => setSelectedAppId(null)}
-        onUpdated={() => loadAnalytics(dims)}
+        onUpdated={() => void refreshAll()}
       />
       <AgentCaptureDrawer
         open={agentOpen}
         onClose={() => setAgentOpen(false)}
-        onIngested={() => loadAnalytics(dims)}
+        onIngested={() => void refreshAll()}
       />
       <ReviewQueueDrawer
         open={reviewOpen}
         onClose={() => setReviewOpen(false)}
-        onChanged={() => loadAnalytics(dims)}
+        onChanged={() => void refreshAll()}
       />
     </div>
   );

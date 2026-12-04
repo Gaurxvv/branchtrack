@@ -14,11 +14,7 @@ import { flattenTreeToFlow } from '../components/branch-flow-graph';
 import { BranchTreeTable } from '../components/branch-tree-table';
 import { DashboardShell } from '../components/dashboard-shell';
 import { KpiStrip } from '../components/kpi-strip';
-import {
-  buildMonthlyChartSeries,
-  MonthlyCharts,
-  type MonthlySeriesItem,
-} from '../components/monthly-charts';
+import { SourceEffectiveness } from '../components/source-effectiveness';
 import {
   buildMergeCandidates,
   ReviewQueueDrawer,
@@ -47,66 +43,10 @@ function makeApp(overrides: Partial<ApplicationRecord> = {}): ApplicationRecord 
   };
 }
 
-describe('MonthlyCharts helpers and rendering', () => {
-  const sampleSeries: MonthlySeriesItem[] = [
-    {
-      month: '2026-11',
-      totalApps: 3,
-      uniqueCompanies: 2,
-      byRoleCategory: { frontend: 2, fullstack: 1 },
-      bySource: { linkedin: 2, referral: 1 },
-      byStatus: { applied: 2, screening: 1 },
-    },
-    {
-      month: '2026-12',
-      totalApps: 4,
-      uniqueCompanies: 3,
-      byRoleCategory: { frontend: 1, ai_ml: 3 },
-      bySource: { company_site: 3, linkedin: 1 },
-      byStatus: { applied: 1, interview: 3 },
-    },
-  ];
-
-  it('builds overview series with totalApps and uniqueCompanies', () => {
-    const result = buildMonthlyChartSeries(sampleSeries, 'overview');
-    expect(result.keys).toEqual(['totalApps', 'uniqueCompanies']);
-    expect(result.data).toEqual([
-      { month: '2026-11', totalApps: 3, uniqueCompanies: 2 },
-      { month: '2026-12', totalApps: 4, uniqueCompanies: 3 },
-    ]);
-  });
-
-  it('builds stacked series by roleCategory, source, and status with zero-filled missing keys', () => {
-    const byRole = buildMonthlyChartSeries(sampleSeries, 'roleCategory');
-    expect(byRole.keys).toEqual(['ai_ml', 'frontend', 'fullstack']);
-    expect(byRole.data).toEqual([
-      { month: '2026-11', ai_ml: 0, frontend: 2, fullstack: 1 },
-      { month: '2026-12', ai_ml: 3, frontend: 1, fullstack: 0 },
-    ]);
-
-    const bySource = buildMonthlyChartSeries(sampleSeries, 'source');
-    expect(bySource.keys).toEqual(['company_site', 'linkedin', 'referral']);
-    expect(bySource.data[0]).toEqual({
-      month: '2026-11',
-      company_site: 0,
-      linkedin: 2,
-      referral: 1,
-    });
-
-    const byStatus = buildMonthlyChartSeries(sampleSeries, 'status');
-    expect(byStatus.keys).toEqual(['applied', 'interview', 'screening']);
-    expect(byStatus.data[1]).toEqual({
-      month: '2026-12',
-      applied: 1,
-      interview: 3,
-      screening: 0,
-    });
-  });
-
-  it('renders MonthlyCharts stack-by toggle buttons and source ROI table', () => {
+describe('SourceEffectiveness rendering', () => {
+  it('renders the source table with response rates', () => {
     const html = renderToStaticMarkup(
-      React.createElement(MonthlyCharts, {
-        monthlySeries: sampleSeries,
+      React.createElement(SourceEffectiveness, {
         sourceRoi: [
           {
             source: 'linkedin',
@@ -121,13 +61,17 @@ describe('MonthlyCharts helpers and rendering', () => {
       })
     );
 
-    expect(html).toContain('Overview');
-    expect(html).toContain('Role Category');
-    expect(html).toContain('Source');
-    expect(html).toContain('Status');
     expect(html).toContain('Source Effectiveness');
     expect(html).toContain('linkedin');
     expect(html).toContain('33%');
+  });
+
+  it('renders the empty state', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(SourceEffectiveness, { sourceRoi: [] })
+    );
+
+    expect(html).toContain('No source data yet.');
   });
 });
 
