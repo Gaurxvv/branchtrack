@@ -1,0 +1,14 @@
+name: Gmail Incremental Sync
+on:
+  schedule:
+    - cron: '*/20 * * * *'
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Gmail Sync Endpoint
+        run: |
+          curl -fsS -X POST "${{ secrets.APP_BASE_URL }}/api/cron/gmail-sync" \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}"
