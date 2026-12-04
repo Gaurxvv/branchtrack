@@ -1,0 +1,8 @@
+node_modules
+.next
+.output
+.wxt
+dist
+coverage
+.env
+.env.local
