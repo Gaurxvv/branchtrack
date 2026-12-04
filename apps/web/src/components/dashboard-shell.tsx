@@ -3,7 +3,7 @@
 import type { BranchDimension, BranchTreeNode } from '@job-tracker/core';
 import { LogOut, RefreshCw, Sparkles } from 'lucide-react';
 import { signOut } from 'next-auth/react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatApiError } from '@/lib/format-error';
 import { AgentCaptureDrawer } from './agent-capture-drawer';
 import { ApplicationDrawer } from './application-drawer';
@@ -25,17 +25,46 @@ interface AnalyticsResponse {
   };
 }
 
+export const SYNC_POLL_INTERVAL_MS = 4_000;
+export const IDLE_POLL_INTERVAL_MS = 20_000;
+export const FOCUS_REFRESH_THROTTLE_MS = 2_000;
+
+/**
+ * Returns the active dashboard polling interval in milliseconds, or `null` when
+ * the tab is hidden so background tabs do not waste API/DB requests.
+ */
+export function getRefreshIntervalMs(syncing: boolean, hidden: boolean): number | null {
+  if (hidden) return null;
+  return syncing ? SYNC_POLL_INTERVAL_MS : IDLE_POLL_INTERVAL_MS;
+}
+
+/**
+ * Guards focus/visibility revalidation so rapid back-to-back events do not
+ * trigger duplicate refreshes within `FOCUS_REFRESH_THROTTLE_MS`.
+ */
+export function shouldRefreshOnFocus(
+  lastRefreshAt: number,
+  now: number,
+  hidden: boolean
+): boolean {
+  if (hidden) return false;
+  return now - lastRefreshAt >= FOCUS_REFRESH_THROTTLE_MS;
+}
+
 export function DashboardShell({ ownerEmail }: { ownerEmail: string }) {
   const [dims, setDims] = useState<BranchDimension[]>(['appliedMonth', 'roleCategory', 'company']);
   const [data, setData] = useState<AnalyticsResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [isHidden, setIsHidden] = useState(false);
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null);
   const [agentOpen, setAgentOpen] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [applications, setApplications] = useState<ApplicationRow[]>([]);
   const [appsError, setAppsError] = useState<string | null>(null);
+  const lastRefreshAtRef = useRef(0);
+  const refreshInFlightRef = useRef(false);
 
   const loadAnalytics = useCallback(async (dimensions: BranchDimension[]) => {
     setLoadError(null);
@@ -88,14 +117,50 @@ export function DashboardShell({ ownerEmail }: { ownerEmail: string }) {
     }
   }, []);
 
-  useEffect(() => {
-    void loadAnalytics(dims);
-    void loadApplications();
+  const refreshAll = useCallback(async () => {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    lastRefreshAtRef.current = Date.now();
+    try {
+      await Promise.all([loadAnalytics(dims), loadApplications()]);
+    } finally {
+      refreshInFlightRef.current = false;
+    }
   }, [dims, loadAnalytics, loadApplications]);
 
-  const refreshAll = useCallback(async () => {
-    await Promise.all([loadAnalytics(dims), loadApplications()]);
-  }, [dims, loadAnalytics, loadApplications]);
+  useEffect(() => {
+    void refreshAll();
+  }, [refreshAll]);
+
+  useEffect(() => {
+    setIsHidden(document.hidden);
+
+    function handleFocusOrVisible() {
+      const hidden = document.hidden;
+      setIsHidden(hidden);
+      if (shouldRefreshOnFocus(lastRefreshAtRef.current, Date.now(), hidden)) {
+        void refreshAll();
+      }
+    }
+
+    window.addEventListener('focus', handleFocusOrVisible);
+    document.addEventListener('visibilitychange', handleFocusOrVisible);
+    return () => {
+      window.removeEventListener('focus', handleFocusOrVisible);
+      document.removeEventListener('visibilitychange', handleFocusOrVisible);
+    };
+  }, [refreshAll]);
+
+  useEffect(() => {
+    const intervalMs = getRefreshIntervalMs(syncing, isHidden);
+    if (intervalMs === null) return;
+    const timer = window.setInterval(() => {
+      void refreshAll();
+    }, intervalMs);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [syncing, isHidden, refreshAll]);
 
   async function syncGmail() {
     setSyncing(true);

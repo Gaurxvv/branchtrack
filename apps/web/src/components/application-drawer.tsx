@@ -2,11 +2,10 @@
 
 import {
   ApplicationStatusSchema,
-  RoleCategorySchema,
   type ApplicationStatus,
   type RoleCategory,
 } from '@job-tracker/core';
-import { ExternalLink, X } from 'lucide-react';
+import { ExternalLink, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { formatApiError } from '@/lib/format-error';
 import { formatDateTimeUtc } from '@/lib/format-date';
@@ -37,10 +36,11 @@ export function ApplicationDrawerContent({
   events,
   loading,
   error,
+  deleting = false,
   note,
   onNoteChange,
   onStatusChange,
-  onRoleCategoryChange,
+  onDelete,
   onAddNote,
   onClose,
 }: {
@@ -48,20 +48,22 @@ export function ApplicationDrawerContent({
   events: TimelineEvent[];
   loading: boolean;
   error: string | null;
+  deleting?: boolean;
   note: string;
   onNoteChange: (value: string) => void;
   onStatusChange: (status: ApplicationStatus) => void;
-  onRoleCategoryChange: (roleCategory: RoleCategory) => void;
+  onDelete?: () => void;
   onAddNote: (e: React.FormEvent) => void;
   onClose: () => void;
 }) {
   const [showJd, setShowJd] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const hasFullJd = Boolean(app?.jdRaw) && app?.source !== 'email_outreach';
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/60">
       <div className="h-full w-full max-w-lg overflow-y-auto border-l border-zinc-800 bg-zinc-950 p-6">
-        <div className="flex items-start justify-between">
+        <div className="flex items-start justify-between gap-3">
           {app ? (
             <div>
               <div className="text-xs text-zinc-400">
@@ -72,14 +74,51 @@ export function ApplicationDrawerContent({
           ) : (
             <h2 className="text-base font-semibold text-zinc-100">Application Details</h2>
           )}
-          <button
-            type="button"
-            aria-label="Close"
-            onClick={onClose}
-            className="text-zinc-400 hover:text-zinc-100"
-          >
-            <X className="h-5 w-5" />
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            {app && onDelete && !confirmDelete && (
+              <button
+                type="button"
+                aria-label="Delete application"
+                title="Delete application"
+                disabled={deleting}
+                onClick={() => setConfirmDelete(true)}
+                className="rounded-md p-1.5 text-zinc-400 hover:bg-rose-950/50 hover:text-rose-400 disabled:opacity-50"
+              >
+                <Trash2 className="h-4 w-4" />
+              </button>
+            )}
+            {app && onDelete && confirmDelete && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={() => {
+                    setConfirmDelete(false);
+                    onDelete();
+                  }}
+                  className="rounded-md bg-rose-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+                >
+                  {deleting ? 'Deleting...' : 'Delete'}
+                </button>
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={() => setConfirmDelete(false)}
+                  className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              aria-label="Close"
+              onClick={onClose}
+              className="rounded-md p-1 text-zinc-400 hover:text-zinc-100"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
         </div>
 
         {error && (
@@ -108,19 +147,6 @@ export function ApplicationDrawerContent({
                 {ApplicationStatusSchema.options.map((s) => (
                   <option key={s} value={s}>
                     {s}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="Role Category"
-                value={app.roleCategory}
-                onChange={(e) => onRoleCategoryChange(e.target.value as RoleCategory)}
-                className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-sm text-zinc-100"
-              >
-                {RoleCategorySchema.options.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
                   </option>
                 ))}
               </select>
@@ -224,6 +250,7 @@ export function ApplicationDrawer({
   const [events, setEvents] = useState<TimelineEvent[]>([]);
   const [note, setNote] = useState('');
   const [loading, setLoading] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -278,9 +305,7 @@ export function ApplicationDrawer({
     setEvents(refreshed.events ?? []);
   }
 
-  async function patchField(
-    patch: Partial<{ currentStatus: ApplicationStatus; roleCategory: RoleCategory }>
-  ) {
+  async function patchField(patch: Partial<{ currentStatus: ApplicationStatus }>) {
     if (!app) return;
     setError(null);
     try {
@@ -298,6 +323,28 @@ export function ApplicationDrawer({
       onUpdated();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update application');
+    }
+  }
+
+  async function handleDelete() {
+    if (!app || deleting) return;
+    setDeleting(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/applications/${app.id}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        setError(formatApiError(body?.error, 'Failed to delete application'));
+        return;
+      }
+      onUpdated();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete application');
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -329,10 +376,11 @@ export function ApplicationDrawer({
       events={events}
       loading={loading || (!app && !error)}
       error={error}
+      deleting={deleting}
       note={note}
       onNoteChange={setNote}
       onStatusChange={(status) => void patchField({ currentStatus: status })}
-      onRoleCategoryChange={(roleCategory) => void patchField({ roleCategory })}
+      onDelete={() => void handleDelete()}
       onAddNote={addNote}
       onClose={onClose}
     />

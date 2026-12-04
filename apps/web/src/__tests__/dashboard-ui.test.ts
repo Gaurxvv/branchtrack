@@ -12,7 +12,14 @@ import { ApplicationDrawer, ApplicationDrawerContent } from '../components/appli
 import { BranchExplorer } from '../components/branch-explorer';
 import { flattenTreeToFlow } from '../components/branch-flow-graph';
 import { BranchTreeTable } from '../components/branch-tree-table';
-import { DashboardShell } from '../components/dashboard-shell';
+import {
+  DashboardShell,
+  FOCUS_REFRESH_THROTTLE_MS,
+  getRefreshIntervalMs,
+  IDLE_POLL_INTERVAL_MS,
+  shouldRefreshOnFocus,
+  SYNC_POLL_INTERVAL_MS,
+} from '../components/dashboard-shell';
 import { KpiStrip } from '../components/kpi-strip';
 import { SourceEffectiveness } from '../components/source-effectiveness';
 import {
@@ -237,7 +244,7 @@ describe('BranchFlowGraph & Branch Explorer components', () => {
     expect(dup.message.toLowerCase()).toContain('duplicate');
   });
 
-  it('renders loading/error states and roleCategory select in ApplicationDrawer', () => {
+  it('renders loading/error states, delete button, and omits roleCategory select in ApplicationDrawer', () => {
     const loadingHtml = renderToStaticMarkup(
       React.createElement(ApplicationDrawer, {
         applicationId: '11111111-1111-4111-8111-111111111111',
@@ -256,7 +263,7 @@ describe('BranchFlowGraph & Branch Explorer components', () => {
         note: '',
         onNoteChange: () => {},
         onStatusChange: () => {},
-        onRoleCategoryChange: () => {},
+        onDelete: () => {},
         onAddNote: (e: React.FormEvent) => e.preventDefault(),
         onClose: () => {},
       })
@@ -283,15 +290,15 @@ describe('BranchFlowGraph & Branch Explorer components', () => {
         note: '',
         onNoteChange: () => {},
         onStatusChange: () => {},
-        onRoleCategoryChange: () => {},
+        onDelete: () => {},
         onAddNote: (e: React.FormEvent) => e.preventDefault(),
         onClose: () => {},
       })
     );
     expect(detailHtml).toContain('Update failed');
-    expect(detailHtml).toContain('aria-label="Role Category"');
-    expect(detailHtml).toContain('ai_ml');
-    expect(detailHtml).toContain('fullstack');
+    expect(detailHtml).toContain('aria-label="Status"');
+    expect(detailHtml).toContain('aria-label="Delete application"');
+    expect(detailHtml).not.toContain('aria-label="Role Category"');
   });
 
   it('renders Review Queue count and Sign Out button in DashboardShell', () => {
@@ -301,6 +308,17 @@ describe('BranchFlowGraph & Branch Explorer components', () => {
     expect(shellHtml).toContain('BranchTrack');
     expect(shellHtml).toContain('Review Queue (0)');
     expect(shellHtml).toContain('Sign Out');
+  });
+
+  it('computes smart polling intervals and focus revalidation throttling', () => {
+    expect(getRefreshIntervalMs(false, false)).toBe(IDLE_POLL_INTERVAL_MS);
+    expect(getRefreshIntervalMs(true, false)).toBe(SYNC_POLL_INTERVAL_MS);
+    expect(getRefreshIntervalMs(false, true)).toBeNull();
+    expect(getRefreshIntervalMs(true, true)).toBeNull();
+
+    expect(shouldRefreshOnFocus(1_000, 1_000 + FOCUS_REFRESH_THROTTLE_MS - 1, false)).toBe(false);
+    expect(shouldRefreshOnFocus(1_000, 1_000 + FOCUS_REFRESH_THROTTLE_MS, false)).toBe(true);
+    expect(shouldRefreshOnFocus(1_000, 10_000, true)).toBe(false);
   });
 
   it('renders merge controls and error state in ReviewQueueDrawer', () => {
