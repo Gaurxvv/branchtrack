@@ -3,6 +3,7 @@ export interface EmailEnvelope {
   to: string[];
   subject: string;
   snippet: string;
+  body?: string;
   hasResumeAttachment: boolean;
   isCalendarReply?: boolean;
 }
@@ -42,13 +43,33 @@ const INBOX_KEYWORDS = [
 const SENT_KEYWORDS = [
   'applying for',
   'application for',
+  'applications for',
   'interested in',
+  'reaching out',
+  'cold email',
   'resume',
   'curriculum vitae',
   'portfolio',
   'hiring',
   'open role',
+  'open position',
+  'job opening',
+  'job opportunity',
   'engineer role',
+  'developer role',
+  'internship',
+  'referral',
+  'frontend',
+  'front-end',
+  'backend',
+  'back-end',
+  'full stack',
+  'fullstack',
+  'software engineer',
+  'product manager',
+  'product design',
+  'data engineer',
+  'data scientist',
 ];
 
 export function shouldInspectInboxEmail(email: EmailEnvelope): boolean {
@@ -64,6 +85,8 @@ export function shouldInspectSentEmail(email: EmailEnvelope): boolean {
   if (email.isCalendarReply) return false;
   if (/^(accepted|declined|tentative):/i.test(email.subject.trim())) return false;
   if (email.hasResumeAttachment) return true;
-  const haystack = `${email.subject}\n${email.snippet}`.toLowerCase();
+  // Cold DMs often have a vague subject, so scan the opening of the body too.
+  const haystack = `${email.subject}\n${email.snippet}\n${(email.body ?? '').slice(0, 2000)}`
+    .toLowerCase();
   return SENT_KEYWORDS.some((kw) => haystack.includes(kw));
 }

@@ -2,7 +2,6 @@ import {
   buildEmailPromptInput,
   EMAIL_EXTRACTION_SYSTEM_PROMPT,
   ExtractedApplicationSchema,
-  shouldInspectInboxEmail,
   shouldInspectSentEmail,
 } from '@job-tracker/core';
 import { eq } from 'drizzle-orm';
@@ -72,6 +71,10 @@ export interface GmailSyncDeps {
   ingestCandidate?: typeof processIngestCandidate;
   ingestStore?: Pick<IngestStore, 'findIngestionLog' | 'upsertIngestionLog' | 'listFailedLogs'>;
   fetchFn?: typeof fetch;
+  /** Overrides the sent-only Gmail search query and forces list mode (skips History API). */
+  queryOverride?: string;
+  /** Ignores the stored historyId and always lists messages via the search query. */
+  ignoreHistory?: boolean;
 }
 
 function collectParts(part?: GmailPart): {
@@ -252,6 +255,18 @@ async function extractAndIngestParsedMessage(args: {
       prompt,
       ExtractedApplicationSchema
     );
+    if (
+      !extracted.isJobRelated ||
+      (extracted.intent !== 'new_application' && extracted.intent !== 'cold_outreach')
+    ) {
+      await ingestStore.upsertIngestionLog({
+        channel,
+        externalId: parsed.id,
+        status: 'ignored',
+        rawPayload,
+      });
+      return 'ignored';
+    }
     const result = await ingestCandidate({
       channel,
       externalId: parsed.id,
@@ -276,9 +291,9 @@ async function extractAndIngestParsedMessage(args: {
 }
 
 /**
- * Incrementally syncs the owner's Gmail inbox and sent messages using Gmail History API
- * with automatic fallback to `newer_than:2d -in:drafts` (expired historyId) or
- * `newer_than:60d -in:drafts` (initial sync), paginated up to 5 pages / 500 messages.
+ * Incrementally syncs the owner's Gmail sent mail using the History API, capturing only
+ * outbound applications/cold outreach. Falls back to `newer_than:2d` (expired historyId) or
+ * `newer_than:7d` (initial sync) sent-only queries, paginated up to 5 pages / 500 messages.
  */
 export async function syncGmailForOwner(deps?: GmailSyncDeps): Promise<{
   inspected: number;
@@ -291,6 +306,8 @@ export async function syncGmailForOwner(deps?: GmailSyncDeps): Promise<{
   const extractJson = deps?.extractJson ?? extractStructuredJson;
   const ingestCandidate = deps?.ingestCandidate ?? processIngestCandidate;
   const ingestStore = deps?.ingestStore ?? drizzleIngestStore;
+  const queryOverride = deps?.queryOverride;
+  const ignoreHistory = deps?.ignoreHistory ?? false;
 
   const getSettings =
     deps?.getOwnerSettings ??
@@ -326,190 +343,209 @@ export async function syncGmailForOwner(deps?: GmailSyncDeps): Promise<{
   const profileRes = await gmailFetch<{ historyId: string }>(accessToken, 'profile', fetchFn);
   const latestHistoryId = profileRes.data?.historyId ?? settings.gmailHistoryId;
 
-  const messageIds = new Set<string>();
-  let usedHistory = false;
-
-  if (settings.gmailHistoryId) {
-    let pageToken: string | undefined;
-    for (let page = 0; page < MAX_LIST_PAGES && messageIds.size < MAX_MESSAGES_PER_RUN; page++) {
-      const pageParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
-      const hist = await gmailFetch<{
-        history?: Array<{ messagesAdded?: Array<{ message: { id: string } }> }>;
-        nextPageToken?: string;
-      }>(
-        accessToken,
-        `history?startHistoryId=${encodeURIComponent(settings.gmailHistoryId)}&historyTypes=messageAdded${pageParam}`,
-        fetchFn
-      );
-
-      if (hist.status === 200 && hist.data) {
-        usedHistory = true;
-        for (const h of hist.data.history ?? []) {
-          for (const added of h.messagesAdded ?? []) {
-            if (messageIds.size >= MAX_MESSAGES_PER_RUN) break;
-            messageIds.add(added.message.id);
-          }
-          if (messageIds.size >= MAX_MESSAGES_PER_RUN) break;
-        }
-        if (!hist.data.nextPageToken || messageIds.size >= MAX_MESSAGES_PER_RUN) break;
-        pageToken = hist.data.nextPageToken;
-      } else if (hist.status === 404 || hist.status === 410) {
-        usedHistory = false;
-        messageIds.clear();
-        break;
-      } else {
-        throw new Error(`Gmail history list failed with status ${hist.status}`);
-      }
-    }
-  }
-
-  if (!usedHistory) {
-    const query = settings.gmailHistoryId
-      ? 'newer_than:2d -in:drafts'
-      : 'newer_than:60d -in:drafts';
-    let pageToken: string | undefined;
-    for (let page = 0; page < MAX_LIST_PAGES && messageIds.size < MAX_MESSAGES_PER_RUN; page++) {
-      const pageParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
-      const list = await gmailFetch<{
-        messages?: Array<{ id: string }>;
-        nextPageToken?: string;
-      }>(
-        accessToken,
-        `messages?q=${encodeURIComponent(query)}&maxResults=100${pageParam}`,
-        fetchFn
-      );
-      if (list.status >= 400) {
-        throw new Error(`Gmail messages list failed with status ${list.status}`);
-      }
-      for (const m of list.data?.messages ?? []) {
-        if (messageIds.size >= MAX_MESSAGES_PER_RUN) break;
-        messageIds.add(m.id);
-      }
-      if (!list.data?.nextPageToken || messageIds.size >= MAX_MESSAGES_PER_RUN) break;
-      pageToken = list.data.nextPageToken;
-    }
-  }
-
   let inspected = 0;
   let processed = 0;
   let ignored = 0;
   let failed = 0;
   const seenExternalIds = new Set<string>();
+  let completed = false;
 
-  for (const id of messageIds) {
-    seenExternalIds.add(id);
-    const msgRes = await gmailFetch<GmailMessagePayload>(
-      accessToken,
-      `messages/${id}?format=full`,
-      fetchFn
-    );
-    if (msgRes.status === 404 || msgRes.status === 410) {
-      continue;
-    }
-    if (msgRes.status >= 400 || !msgRes.data) {
-      failed += 1;
-      continue;
-    }
-    if (msgRes.data.labelIds?.includes('DRAFT')) {
-      continue;
-    }
+  try {
+    const messageIds = new Set<string>();
+    let usedHistory = false;
 
-    const parsed = parseGmailMessage(msgRes.data);
-    const channel = parsed.direction === 'sent' ? 'gmail_sent' : 'gmail_inbox';
-    const envelope = {
-      from: parsed.from,
-      to: parsed.to
-        ? parsed.to
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : [],
-      subject: parsed.subject,
-      snippet: parsed.snippet,
-      hasResumeAttachment: parsed.hasResumeAttachment,
-      isCalendarReply: parsed.isCalendarReply,
-    };
+    if (settings.gmailHistoryId && !ignoreHistory) {
+      let pageToken: string | undefined;
+      for (let page = 0; page < MAX_LIST_PAGES && messageIds.size < MAX_MESSAGES_PER_RUN; page++) {
+        const pageParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+        const hist = await gmailFetch<{
+          history?: Array<{ messagesAdded?: Array<{ message: { id: string } }> }>;
+          nextPageToken?: string;
+        }>(
+          accessToken,
+          `history?startHistoryId=${encodeURIComponent(settings.gmailHistoryId)}&historyTypes=messageAdded&labelId=SENT${pageParam}`,
+          fetchFn
+        );
 
-    const shouldInspect =
-      parsed.direction === 'sent'
-        ? shouldInspectSentEmail(envelope)
-        : shouldInspectInboxEmail(envelope);
-
-    if (!shouldInspect) {
-      ignored += 1;
-      continue;
+        if (hist.status === 200 && hist.data) {
+          usedHistory = true;
+          for (const h of hist.data.history ?? []) {
+            for (const added of h.messagesAdded ?? []) {
+              if (messageIds.size >= MAX_MESSAGES_PER_RUN) break;
+              messageIds.add(added.message.id);
+            }
+            if (messageIds.size >= MAX_MESSAGES_PER_RUN) break;
+          }
+          if (!hist.data.nextPageToken || messageIds.size >= MAX_MESSAGES_PER_RUN) break;
+          pageToken = hist.data.nextPageToken;
+        } else if (hist.status === 404 || hist.status === 410) {
+          usedHistory = false;
+          messageIds.clear();
+          break;
+        } else {
+          throw new Error(`Gmail history list failed with status ${hist.status}`);
+        }
+      }
     }
 
-    // Skip already-ingested messages (unless prior attempt failed) before calling the LLM.
-    const existingLog = await ingestStore.findIngestionLog(channel, parsed.id);
-    if (existingLog && existingLog.status !== 'failed') {
-      ignored += 1;
-      continue;
+    if (!usedHistory) {
+      const query =
+        queryOverride ??
+        (settings.gmailHistoryId
+          ? 'in:sent newer_than:2d -in:drafts'
+          : 'in:sent newer_than:7d -in:drafts');
+      let pageToken: string | undefined;
+      for (let page = 0; page < MAX_LIST_PAGES && messageIds.size < MAX_MESSAGES_PER_RUN; page++) {
+        const pageParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+        const list = await gmailFetch<{
+          messages?: Array<{ id: string }>;
+          nextPageToken?: string;
+        }>(
+          accessToken,
+          `messages?q=${encodeURIComponent(query)}&maxResults=100${pageParam}`,
+          fetchFn
+        );
+        if (list.status >= 400) {
+          throw new Error(`Gmail messages list failed with status ${list.status}`);
+        }
+        for (const m of list.data?.messages ?? []) {
+          if (messageIds.size >= MAX_MESSAGES_PER_RUN) break;
+          messageIds.add(m.id);
+        }
+        if (!list.data?.nextPageToken || messageIds.size >= MAX_MESSAGES_PER_RUN) break;
+        pageToken = list.data.nextPageToken;
+      }
     }
 
-    inspected += 1;
-    const outcome = await extractAndIngestParsedMessage({
-      parsed,
-      channel,
-      extractJson,
-      ingestCandidate,
-      ingestStore,
-    });
-    if (outcome === 'processed') processed += 1;
-    else if (outcome === 'ignored') ignored += 1;
-    else failed += 1;
-  }
-
-  const failedLogs =
-    (await ingestStore.listFailedLogs?.(['gmail_inbox', 'gmail_sent'], MAX_FAILED_RETRY_PER_RUN)) ??
-    [];
-  for (const log of failedLogs) {
-    if (log.channel !== 'gmail_inbox' && log.channel !== 'gmail_sent') continue;
-    if (seenExternalIds.has(log.externalId)) continue;
-    seenExternalIds.add(log.externalId);
-
-    let parsed = parseMessageFromFailedLog(log.rawPayload, log.channel, log.externalId);
-    if (!parsed) {
+    for (const id of messageIds) {
+      seenExternalIds.add(id);
       const msgRes = await gmailFetch<GmailMessagePayload>(
         accessToken,
-        `messages/${log.externalId}?format=full`,
+        `messages/${id}?format=full`,
         fetchFn
       );
       if (msgRes.status === 404 || msgRes.status === 410) {
-        await ingestStore.upsertIngestionLog({
-          channel: log.channel,
-          externalId: log.externalId,
-          status: 'ignored',
-          rawPayload: log.rawPayload ?? {},
-        });
-        ignored += 1;
         continue;
       }
       if (msgRes.status >= 400 || !msgRes.data) {
         failed += 1;
         continue;
       }
-      parsed = parseGmailMessage(msgRes.data);
+      if (msgRes.data.labelIds?.includes('DRAFT')) {
+        continue;
+      }
+
+      const parsed = parseGmailMessage(msgRes.data);
+      if (parsed.direction !== 'sent') {
+        ignored += 1;
+        continue;
+      }
+      const channel = 'gmail_sent';
+      const envelope = {
+        from: parsed.from,
+        to: parsed.to
+          ? parsed.to
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [],
+        subject: parsed.subject,
+        snippet: parsed.snippet,
+        body: parsed.body,
+        hasResumeAttachment: parsed.hasResumeAttachment,
+        isCalendarReply: parsed.isCalendarReply,
+      };
+
+      if (!shouldInspectSentEmail(envelope)) {
+        ignored += 1;
+        continue;
+      }
+
+      // Skip already-ingested messages (unless prior attempt failed) before calling the LLM.
+      const existingLog = await ingestStore.findIngestionLog(channel, parsed.id);
+      if (existingLog && existingLog.status !== 'failed') {
+        ignored += 1;
+        continue;
+      }
+
+      inspected += 1;
+      const outcome = await extractAndIngestParsedMessage({
+        parsed,
+        channel,
+        extractJson,
+        ingestCandidate,
+        ingestStore,
+      });
+      if (outcome === 'processed') processed += 1;
+      else if (outcome === 'ignored') ignored += 1;
+      else failed += 1;
     }
 
-    inspected += 1;
-    const outcome = await extractAndIngestParsedMessage({
-      parsed,
-      channel: log.channel,
-      extractJson,
-      ingestCandidate,
-      ingestStore,
-    });
-    if (outcome === 'processed') processed += 1;
-    else if (outcome === 'ignored') ignored += 1;
-    else failed += 1;
-  }
+    const failedLogs =
+      (await ingestStore.listFailedLogs?.(['gmail_sent'], MAX_FAILED_RETRY_PER_RUN)) ?? [];
+    for (const log of failedLogs) {
+      if (log.channel !== 'gmail_sent') continue;
+      if (seenExternalIds.has(log.externalId)) continue;
+      seenExternalIds.add(log.externalId);
 
-  await updateSettings({
-    ...(failed === 0 ? { gmailHistoryId: latestHistoryId ?? settings.gmailHistoryId } : {}),
-    lastSyncedAt: new Date(),
-    gmailTokenInvalid: false,
-  });
+      let parsed = parseMessageFromFailedLog(log.rawPayload, log.channel, log.externalId);
+      if (!parsed) {
+        const msgRes = await gmailFetch<GmailMessagePayload>(
+          accessToken,
+          `messages/${log.externalId}?format=full`,
+          fetchFn
+        );
+        if (msgRes.status === 404 || msgRes.status === 410) {
+          await ingestStore.upsertIngestionLog({
+            channel: log.channel,
+            externalId: log.externalId,
+            status: 'ignored',
+            rawPayload: log.rawPayload ?? {},
+          });
+          ignored += 1;
+          continue;
+        }
+        if (msgRes.status >= 400 || !msgRes.data) {
+          failed += 1;
+          continue;
+        }
+        parsed = parseGmailMessage(msgRes.data);
+      }
+
+      inspected += 1;
+      const outcome = await extractAndIngestParsedMessage({
+        parsed,
+        channel: log.channel,
+        extractJson,
+        ingestCandidate,
+        ingestStore,
+      });
+      if (outcome === 'processed') processed += 1;
+      else if (outcome === 'ignored') ignored += 1;
+      else failed += 1;
+    }
+
+    completed = true;
+  } finally {
+    const patch: {
+      gmailHistoryId?: string | null;
+      lastSyncedAt: Date;
+      gmailTokenInvalid: boolean;
+    } = {
+      lastSyncedAt: new Date(),
+      gmailTokenInvalid: false,
+    };
+    if (completed && failed === 0) {
+      patch.gmailHistoryId = latestHistoryId ?? settings.gmailHistoryId;
+    }
+
+    try {
+      await updateSettings(patch);
+    } catch (persistErr) {
+      console.error('[gmail-sync] Failed to persist sync state:', persistErr);
+      if (completed) throw persistErr;
+    }
+  }
 
   return { inspected, processed, ignored, failed };
 }

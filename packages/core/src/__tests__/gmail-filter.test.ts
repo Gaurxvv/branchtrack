@@ -67,6 +67,19 @@ describe('gmail-filter', () => {
     ).toBe(true);
   });
 
+  it('accepts Sent cold DMs where the role only appears in the body', () => {
+    expect(
+      shouldInspectSentEmail({
+        from: 'me@gmail.com',
+        to: ['founder@startup.io'],
+        subject: 'Quick question',
+        snippet: 'Hi, I came across your company.',
+        body: 'Hi, I came across your company and wanted to ask about the Backend Engineer opening.',
+        hasResumeAttachment: false,
+      })
+    ).toBe(true);
+  });
+
   it('ignores Sent calendar replies and casual chats', () => {
     expect(
       shouldInspectSentEmail({

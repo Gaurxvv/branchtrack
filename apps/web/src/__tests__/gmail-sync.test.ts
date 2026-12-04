@@ -143,15 +143,15 @@ describe('parseGmailMessage', () => {
 describe('syncGmailForOwner', () => {
   const sampleExtracted: ExtractedApplication = {
     isJobRelated: true,
-    intent: 'status_update',
+    intent: 'new_application',
     companyName: 'Vercel',
     companyDomain: 'vercel.com',
     roleTitle: 'Staff Frontend Engineer',
     roleCategory: 'frontend',
     source: 'company_site',
-    statusUpdate: 'interview',
-    eventType: 'interview',
-    summary: 'Interview invitation from Vercel',
+    statusUpdate: 'applied',
+    eventType: 'applied',
+    summary: 'Application sent to Vercel',
     jdSummary: null,
     confidence: 0.92,
   };
@@ -244,8 +244,8 @@ describe('syncGmailForOwner', () => {
     const encrypted = encryptSecret('refresh-token-1', TEST_KEY);
     const updateOwnerSettings = vi.fn(async () => {});
     const logs = new Map<string, { status: string; applicationId: string | null }>([
-      ['gmail_inbox:msg-dup', { status: 'processed', applicationId: 'app-1' }],
-      ['gmail_inbox:msg-retry', { status: 'failed', applicationId: null }],
+      ['gmail_sent:msg-dup', { status: 'processed', applicationId: 'app-1' }],
+      ['gmail_sent:msg-retry', { status: 'failed', applicationId: null }],
     ]);
     const upsertedLogs: Array<{
       channel: string;
@@ -266,7 +266,7 @@ describe('syncGmailForOwner', () => {
 
     const fetchFn = makeGmailFetchMock({
       profile: { status: 200, body: { historyId: '500' } },
-      'history?startHistoryId=400&historyTypes=messageAdded': {
+      'history?startHistoryId=400&historyTypes=messageAdded&labelId=SENT': {
         status: 200,
         body: {
           history: [
@@ -286,11 +286,11 @@ describe('syncGmailForOwner', () => {
         body: {
           id: 'msg-noise',
           threadId: 'thr-1',
-          labelIds: ['INBOX'],
+          labelIds: ['SENT'],
           snippet: 'Your Uber receipt',
           payload: {
             headers: [
-              { name: 'From', value: 'receipts@uber.com' },
+              { name: 'From', value: 'gaurav@gmail.com' },
               { name: 'To', value: 'gaurav@gmail.com' },
               { name: 'Subject', value: 'Friday trip' },
             ],
@@ -302,13 +302,13 @@ describe('syncGmailForOwner', () => {
         body: {
           id: 'msg-dup',
           threadId: 'thr-2',
-          labelIds: ['INBOX'],
-          snippet: 'Interview invite',
+          labelIds: ['SENT'],
+          snippet: 'Application for Engineer at Vercel',
           payload: {
             headers: [
-              { name: 'From', value: 'recruiting@vercel.com' },
-              { name: 'To', value: 'gaurav@gmail.com' },
-              { name: 'Subject', value: 'Interview with Vercel' },
+              { name: 'From', value: 'gaurav@gmail.com' },
+              { name: 'To', value: 'recruiting@vercel.com' },
+              { name: 'Subject', value: 'Application for Engineer at Vercel' },
             ],
           },
         },
@@ -318,13 +318,13 @@ describe('syncGmailForOwner', () => {
         body: {
           id: 'msg-retry',
           threadId: 'thr-3',
-          labelIds: ['INBOX'],
-          snippet: 'Next steps for interview',
+          labelIds: ['SENT'],
+          snippet: 'Applying for Backend Engineer at Vercel',
           payload: {
             headers: [
-              { name: 'From', value: 'recruiting@vercel.com' },
-              { name: 'To', value: 'gaurav@gmail.com' },
-              { name: 'Subject', value: 'Next steps at Vercel' },
+              { name: 'From', value: 'gaurav@gmail.com' },
+              { name: 'To', value: 'recruiting@vercel.com' },
+              { name: 'Subject', value: 'Applying for Backend Engineer at Vercel' },
             ],
           },
         },
@@ -381,7 +381,7 @@ describe('syncGmailForOwner', () => {
     expect(ingestCandidate).toHaveBeenCalledTimes(1);
     expect(ingestCandidate).toHaveBeenCalledWith(
       expect.objectContaining({
-        channel: 'gmail_inbox',
+        channel: 'gmail_sent',
         externalId: 'msg-retry',
         gmailThreadId: 'thr-3',
       })
@@ -404,6 +404,75 @@ describe('syncGmailForOwner', () => {
     });
   });
 
+  it('logs but does not ingest sent status updates', async () => {
+    vi.stubEnv('ENCRYPTION_KEY', TEST_KEY);
+    const encrypted = encryptSecret('refresh-token-1', TEST_KEY);
+    const upsertedLogs: Array<{ channel: string; externalId: string; status: string }> = [];
+    const extractJson = vi.fn(async (): Promise<ExtractedApplication> => ({
+      ...sampleExtracted,
+      intent: 'status_update',
+      statusUpdate: 'interview',
+      eventType: 'note',
+    }));
+    const ingestCandidate = vi.fn(async () => ({ action: 'updated' as const }));
+
+    const fetchFn = makeGmailFetchMock({
+      profile: { status: 200, body: { historyId: '505' } },
+      'history?startHistoryId=400&historyTypes=messageAdded&labelId=SENT': {
+        status: 200,
+        body: { history: [{ messagesAdded: [{ message: { id: 'msg-reply' } }] }] },
+      },
+      'messages/msg-reply?format=full': {
+        status: 200,
+        body: {
+          id: 'msg-reply',
+          threadId: 'thr-reply',
+          labelIds: ['SENT'],
+          snippet: 'Tuesday works for the interview',
+          payload: {
+            headers: [
+              { name: 'From', value: 'gaurav@gmail.com' },
+              { name: 'To', value: 'recruiting@vercel.com' },
+              { name: 'Subject', value: 'Re: Application for Engineer at Vercel' },
+            ],
+            body: {
+              data: Buffer.from('Tuesday works for the interview. Thanks!').toString('base64url'),
+            },
+          },
+        },
+      },
+    });
+
+    const summary = await syncGmailForOwner({
+      getOwnerSettings: async () => ({
+        id: 1,
+        ownerEmail: 'gaurav@gmail.com',
+        encryptedGmailRefreshToken: encrypted,
+        gmailHistoryId: '400',
+        gmailTokenInvalid: false,
+      }),
+      updateOwnerSettings: async () => {},
+      fetchFn,
+      extractJson: extractJson as unknown as GmailSyncDeps['extractJson'],
+      ingestCandidate,
+      ingestStore: {
+        findIngestionLog: async () => null,
+        upsertIngestionLog: async (entry) => {
+          upsertedLogs.push(entry);
+        },
+        listFailedLogs: async () => [],
+      },
+    });
+
+    expect(summary).toEqual({ inspected: 1, processed: 0, ignored: 1, failed: 0 });
+    expect(ingestCandidate).not.toHaveBeenCalled();
+    expect(upsertedLogs[0]).toMatchObject({
+      channel: 'gmail_sent',
+      externalId: 'msg-reply',
+      status: 'ignored',
+    });
+  });
+
   it('paginates history.list and messages.list via nextPageToken and excludes drafts', async () => {
     vi.stubEnv('ENCRYPTION_KEY', TEST_KEY);
     const encrypted = encryptSecret('refresh-token-1', TEST_KEY);
@@ -413,14 +482,14 @@ describe('syncGmailForOwner', () => {
 
     const histFetch = makeGmailFetchMock({
       profile: { status: 200, body: { historyId: '600' } },
-      'history?startHistoryId=400&historyTypes=messageAdded': {
+      'history?startHistoryId=400&historyTypes=messageAdded&labelId=SENT': {
         status: 200,
         body: {
           history: [{ messagesAdded: [{ message: { id: 'msg-p1' } }] }],
           nextPageToken: 'page-2',
         },
       },
-      'history?startHistoryId=400&historyTypes=messageAdded&pageToken=page-2': {
+      'history?startHistoryId=400&historyTypes=messageAdded&labelId=SENT&pageToken=page-2': {
         status: 200,
         body: {
           history: [{ messagesAdded: [{ message: { id: 'msg-p2' } }] }],
@@ -431,13 +500,13 @@ describe('syncGmailForOwner', () => {
         body: {
           id: 'msg-p1',
           threadId: 'thr-p1',
-          labelIds: ['INBOX'],
-          snippet: 'Interview invite 1',
+          labelIds: ['SENT'],
+          snippet: 'Applying for Engineer role 1',
           payload: {
             headers: [
-              { name: 'From', value: 'recruiting@vercel.com' },
-              { name: 'To', value: 'gaurav@gmail.com' },
-              { name: 'Subject', value: 'Interview 1' },
+              { name: 'From', value: 'gaurav@gmail.com' },
+              { name: 'To', value: 'recruiting@vercel.com' },
+              { name: 'Subject', value: 'Applying for Engineer 1' },
             ],
           },
         },
@@ -447,13 +516,13 @@ describe('syncGmailForOwner', () => {
         body: {
           id: 'msg-p2',
           threadId: 'thr-p2',
-          labelIds: ['INBOX'],
-          snippet: 'Interview invite 2',
+          labelIds: ['SENT'],
+          snippet: 'Applying for Engineer role 2',
           payload: {
             headers: [
-              { name: 'From', value: 'recruiting@linear.app' },
-              { name: 'To', value: 'gaurav@gmail.com' },
-              { name: 'Subject', value: 'Interview 2' },
+              { name: 'From', value: 'gaurav@gmail.com' },
+              { name: 'To', value: 'recruiting@linear.app' },
+              { name: 'Subject', value: 'Applying for Engineer 2' },
             ],
           },
         },
@@ -485,11 +554,11 @@ describe('syncGmailForOwner', () => {
 
     const listFetch = makeGmailFetchMock({
       profile: { status: 200, body: { historyId: '700' } },
-      'messages?q=newer_than%3A60d%20-in%3Adrafts&maxResults=100': {
+      'messages?q=in%3Asent%20newer_than%3A7d%20-in%3Adrafts&maxResults=100': {
         status: 200,
         body: { messages: [{ id: 'msg-l1' }], nextPageToken: 'm-page-2' },
       },
-      'messages?q=newer_than%3A60d%20-in%3Adrafts&maxResults=100&pageToken=m-page-2': {
+      'messages?q=in%3Asent%20newer_than%3A7d%20-in%3Adrafts&maxResults=100&pageToken=m-page-2': {
         status: 200,
         body: { messages: [{ id: 'msg-l2' }] },
       },
@@ -515,7 +584,7 @@ describe('syncGmailForOwner', () => {
     });
     expect(listSummary).toEqual({ inspected: 0, processed: 0, ignored: 0, failed: 0 });
     expect(listFetch).toHaveBeenCalledWith(
-      'https://gmail.googleapis.com/gmail/v1/users/me/messages?q=newer_than%3A60d%20-in%3Adrafts&maxResults=100&pageToken=m-page-2',
+      'https://gmail.googleapis.com/gmail/v1/users/me/messages?q=in%3Asent%20newer_than%3A7d%20-in%3Adrafts&maxResults=100&pageToken=m-page-2',
       expect.anything()
     );
   });
@@ -570,7 +639,7 @@ describe('syncGmailForOwner', () => {
 
     const fetchFn = makeGmailFetchMock({
       profile: { status: 200, body: { historyId: '550' } },
-      'history?startHistoryId=400&historyTypes=messageAdded': {
+      'history?startHistoryId=400&historyTypes=messageAdded&labelId=SENT': {
         status: 200,
         body: {
           history: [
@@ -623,7 +692,7 @@ describe('syncGmailForOwner', () => {
 
     const fetchFn = makeGmailFetchMock({
       profile: { status: 200, body: { historyId: '510' } },
-      'history?startHistoryId=400&historyTypes=messageAdded': {
+      'history?startHistoryId=400&historyTypes=messageAdded&labelId=SENT': {
         status: 200,
         body: { history: [] },
       },
@@ -686,14 +755,8 @@ describe('syncGmailForOwner', () => {
       },
     });
 
-    expect(summary).toEqual({ inspected: 2, processed: 2, ignored: 0, failed: 0 });
-    expect(ingestCandidate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        channel: 'gmail_inbox',
-        externalId: 'msg-from-payload',
-        gmailThreadId: 'thr-payload',
-      })
-    );
+    expect(summary).toEqual({ inspected: 1, processed: 1, ignored: 0, failed: 0 });
+    expect(ingestCandidate).toHaveBeenCalledTimes(1);
     expect(ingestCandidate).toHaveBeenCalledWith(
       expect.objectContaining({
         channel: 'gmail_sent',
@@ -706,13 +769,13 @@ describe('syncGmailForOwner', () => {
     );
   });
 
-  it('falls back to newer_than:60d on initial sync and newer_than:2d when history returns 404', async () => {
+  it('falls back to newer_than:7d on initial sync and newer_than:2d when history returns 404', async () => {
     vi.stubEnv('ENCRYPTION_KEY', TEST_KEY);
     const encrypted = encryptSecret('refresh-token-1', TEST_KEY);
 
     const initialFetch = makeGmailFetchMock({
       profile: { status: 200, body: { historyId: '900' } },
-      'messages?q=newer_than%3A60d%20-in%3Adrafts&maxResults=100': {
+      'messages?q=in%3Asent%20newer_than%3A7d%20-in%3Adrafts&maxResults=100': {
         status: 200,
         body: { messages: [] },
       },
@@ -737,17 +800,17 @@ describe('syncGmailForOwner', () => {
       ingestStore: noopIngestStore,
     });
     expect(initialFetch).toHaveBeenCalledWith(
-      'https://gmail.googleapis.com/gmail/v1/users/me/messages?q=newer_than%3A60d%20-in%3Adrafts&maxResults=100',
+      'https://gmail.googleapis.com/gmail/v1/users/me/messages?q=in%3Asent%20newer_than%3A7d%20-in%3Adrafts&maxResults=100',
       expect.anything()
     );
 
     const expiredHistoryFetch = makeGmailFetchMock({
       profile: { status: 200, body: { historyId: '901' } },
-      'history?startHistoryId=10&historyTypes=messageAdded': {
+      'history?startHistoryId=10&historyTypes=messageAdded&labelId=SENT': {
         status: 404,
         body: { error: 'History id expired' },
       },
-      'messages?q=newer_than%3A2d%20-in%3Adrafts&maxResults=100': {
+      'messages?q=in%3Asent%20newer_than%3A2d%20-in%3Adrafts&maxResults=100': {
         status: 200,
         body: { messages: [] },
       },
@@ -766,7 +829,7 @@ describe('syncGmailForOwner', () => {
       ingestStore: noopIngestStore,
     });
     expect(expiredHistoryFetch).toHaveBeenCalledWith(
-      'https://gmail.googleapis.com/gmail/v1/users/me/messages?q=newer_than%3A2d%20-in%3Adrafts&maxResults=100',
+      'https://gmail.googleapis.com/gmail/v1/users/me/messages?q=in%3Asent%20newer_than%3A2d%20-in%3Adrafts&maxResults=100',
       expect.anything()
     );
   });
