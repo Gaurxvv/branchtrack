@@ -7,6 +7,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatApiError } from '@/lib/format-error';
 import { AgentCaptureDrawer } from './agent-capture-drawer';
 import { ApplicationDrawer } from './application-drawer';
+import { BranchExplorer } from './branch-explorer';
 import { KpiStrip, type KpiSummary } from './kpi-strip';
 import { ApplicationsList } from '@/components/ApplicationsList';
 import type { ApplicationRow } from '@/components/ApplicationsList';
@@ -52,7 +53,7 @@ export function shouldRefreshOnFocus(
 }
 
 export function DashboardShell({ ownerEmail }: { ownerEmail: string }) {
-  const [dims, setDims] = useState<BranchDimension[]>(['appliedMonth', 'roleCategory', 'company']);
+  const [dims, setDims] = useState<BranchDimension[]>(['source', 'roleCategory', 'currentStatus']);
   const [data, setData] = useState<AnalyticsResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
@@ -247,6 +248,18 @@ export function DashboardShell({ ownerEmail }: { ownerEmail: string }) {
       )}
 
       {data && <KpiStrip kpis={data.kpis} />}
+      {data && (
+        <BranchExplorer
+          tree={data.branchTree}
+          activeDims={dims}
+          defaultView="sankey"
+          onChangeDims={(nextDims) => {
+            setDims(nextDims);
+            void loadAnalytics(nextDims);
+          }}
+          onSelectApp={setSelectedAppId}
+        />
+      )}
       <ApplicationsList applications={applications} onSelect={setSelectedAppId} />
       {data && <SourceEffectiveness sourceRoi={data.sourceRoi} />}
 

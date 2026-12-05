@@ -11,6 +11,7 @@ import { AgentCaptureDrawer, formatAgentResult } from '../components/agent-captu
 import { ApplicationDrawer, ApplicationDrawerContent } from '../components/application-drawer';
 import { BranchExplorer } from '../components/branch-explorer';
 import { flattenTreeToFlow } from '../components/branch-flow-graph';
+import { BranchSankeyGraph, buildSankeyGraph } from '../components/branch-sankey-graph';
 import { BranchTreeTable } from '../components/branch-tree-table';
 import {
   DashboardShell,
@@ -114,6 +115,43 @@ describe('BranchFlowGraph & Branch Explorer components', () => {
     expect(leafNode).toBeDefined();
     expect(Number.isFinite(leafNode!.position.x)).toBe(true);
     expect(Number.isFinite(leafNode!.position.y)).toBe(true);
+  });
+
+  it('builds a multi-column Sankey layout and renders BranchSankeyGraph', () => {
+    const empty = buildSankeyGraph([]);
+    expect(empty.nodes).toEqual([]);
+    expect(empty.links).toEqual([]);
+
+    const tree: BranchTreeNode[] = buildBranchTree(
+      [
+        makeApp({ source: 'linkedin', roleCategory: 'frontend', currentStatus: 'interview' }),
+        makeApp({
+          id: '33333333-3333-4333-8333-333333333333',
+          companyId: '44444444-4444-4444-8444-444444444444',
+          companyName: 'Linear',
+          normalizedCompany: 'linear',
+          source: 'email_outreach',
+          roleCategory: 'fullstack',
+          currentStatus: 'offer',
+        }),
+      ],
+      ['source', 'roleCategory', 'currentStatus']
+    );
+
+    const sankey = buildSankeyGraph(tree);
+    expect(sankey.totalApps).toBe(2);
+    expect(sankey.columns.map((c) => c.label)).toEqual([
+      'Source',
+      'Role Category',
+      'Outcome / Stage',
+    ]);
+    expect(sankey.nodes.length).toBe(6);
+    expect(sankey.links.length).toBe(4);
+
+    const html = renderToStaticMarkup(React.createElement(BranchSankeyGraph, { nodes: tree }));
+    expect(html).toContain('Application journey Sankey diagram');
+    expect(html).toContain('Linkedin');
+    expect(html).toContain('Interview');
   });
 
   it('renders KpiStrip, BranchTreeTable, and BranchExplorer presets', () => {
