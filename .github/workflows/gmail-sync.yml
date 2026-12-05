@@ -1,7 +1,5 @@
 name: Gmail Incremental Sync
 on:
-  schedule:
-    - cron: '*/20 * * * *'
   workflow_dispatch:
 
 jobs:
