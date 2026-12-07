@@ -75,6 +75,8 @@ export interface GmailSyncDeps {
   queryOverride?: string;
   /** Ignores the stored historyId and always lists messages via the search query. */
   ignoreHistory?: boolean;
+  /** Skips retrying older failed ingestion logs from previous runs. */
+  skipFailedRetries?: boolean;
 }
 
 function collectParts(part?: GmailPart): {
@@ -150,6 +152,7 @@ async function exchangeRefreshTokenForAccessToken(
   const res = await fetchFn('https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    signal: AbortSignal.timeout(25_000),
     body: new URLSearchParams({
       client_id: process.env.GOOGLE_CLIENT_ID ?? '',
       client_secret: process.env.GOOGLE_CLIENT_SECRET ?? '',
@@ -176,9 +179,12 @@ async function gmailFetch<T>(
 ): Promise<{ status: number; data?: T }> {
   const res = await fetchFn(`https://gmail.googleapis.com/gmail/v1/users/me/${path}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(25_000),
   });
   if (!res.ok) {
-    try {
+    const deadline = Date.now() + 240_000;
+
+  try {
       await res.body?.cancel();
     } catch {
       // Ignore stream cancellation errors in mocked or closed responses.
@@ -241,6 +247,8 @@ async function extractAndIngestParsedMessage(args: {
 }): Promise<'processed' | 'ignored' | 'failed'> {
   const { parsed, channel, extractJson, ingestCandidate, ingestStore } = args;
   const rawPayload = buildRawPayload(parsed);
+
+  const deadline = Date.now() + 240_000;
 
   try {
     const prompt = buildEmailPromptInput(
@@ -350,6 +358,8 @@ export async function syncGmailForOwner(deps?: GmailSyncDeps): Promise<{
   const seenExternalIds = new Set<string>();
   let completed = false;
 
+  const deadline = Date.now() + 240_000;
+
   try {
     const messageIds = new Set<string>();
     let usedHistory = false;
@@ -418,6 +428,7 @@ export async function syncGmailForOwner(deps?: GmailSyncDeps): Promise<{
     }
 
     for (const id of messageIds) {
+      if (Date.now() >= deadline) break;
       seenExternalIds.add(id);
       const msgRes = await gmailFetch<GmailMessagePayload>(
         accessToken,
@@ -481,9 +492,11 @@ export async function syncGmailForOwner(deps?: GmailSyncDeps): Promise<{
       else failed += 1;
     }
 
-    const failedLogs =
-      (await ingestStore.listFailedLogs?.(['gmail_sent'], MAX_FAILED_RETRY_PER_RUN)) ?? [];
+    const failedLogs = deps?.skipFailedRetries
+      ? []
+      : (await ingestStore.listFailedLogs?.(['gmail_sent'], MAX_FAILED_RETRY_PER_RUN)) ?? [];
     for (const log of failedLogs) {
+      if (Date.now() >= deadline) break;
       if (log.channel !== 'gmail_sent') continue;
       if (seenExternalIds.has(log.externalId)) continue;
       seenExternalIds.add(log.externalId);
@@ -539,7 +552,9 @@ export async function syncGmailForOwner(deps?: GmailSyncDeps): Promise<{
       patch.gmailHistoryId = latestHistoryId ?? settings.gmailHistoryId;
     }
 
-    try {
+    const deadline = Date.now() + 240_000;
+
+  try {
       await updateSettings(patch);
     } catch (persistErr) {
       console.error('[gmail-sync] Failed to persist sync state:', persistErr);

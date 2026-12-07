@@ -12,7 +12,11 @@ export async function POST() {
   }
 
   try {
-    const summary = await syncGmailForOwner();
+    const summary = await syncGmailForOwner({
+      ignoreHistory: true,
+      queryOverride: 'in:sent newer_than:7d -in:drafts',
+      skipFailedRetries: true,
+    });
     return NextResponse.json(summary);
   } catch (err) {
     return NextResponse.json(

@@ -964,34 +964,32 @@ describe('Gmail sync API routes', () => {
     stubOwnerSettingsDb(encrypted);
 
     vi.mocked(requireOwnerSession).mockResolvedValueOnce({ email: 'gaurav@gmail.com' });
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: string | URL | Request) => {
-        const url = String(input);
-        if (url === 'https://oauth2.googleapis.com/token') {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({ access_token: 'access-123' }),
-            text: async () => '',
-          } as Response;
-        }
-        if (url.endsWith('/profile')) {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({ historyId: '410' }),
-            text: async () => '',
-          } as Response;
-        }
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === 'https://oauth2.googleapis.com/token') {
         return {
           ok: true,
           status: 200,
-          json: async () => ({ history: [] }),
+          json: async () => ({ access_token: 'access-123' }),
           text: async () => '',
         } as Response;
-      })
-    );
+      }
+      if (url.endsWith('/profile')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ historyId: '410' }),
+          text: async () => '',
+        } as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ history: [] }),
+        text: async () => '',
+      } as Response;
+    });
+    vi.stubGlobal('fetch', fetchMock);
 
     const okRes = await manualSyncPost();
     expect(okRes.status).toBe(200);
@@ -1001,6 +999,13 @@ describe('Gmail sync API routes', () => {
       ignored: 0,
       failed: 0,
     });
+    const listCall = fetchMock.mock.calls.find(([u]) =>
+      String(u).includes('/messages?q=')
+    );
+    expect(listCall).toBeDefined();
+    expect(String(listCall?.[0])).toContain(
+      encodeURIComponent('in:sent newer_than:7d -in:drafts')
+    );
 
     vi.mocked(requireOwnerSession).mockResolvedValueOnce({ email: 'gaurav@gmail.com' });
     stubOwnerSettingsDb(null);

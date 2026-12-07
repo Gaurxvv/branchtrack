@@ -23,6 +23,7 @@ export async function extractStructuredJson<T>(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey}`,
       },
+      signal: AbortSignal.timeout(25_000),
       body: JSON.stringify({
         model: process.env.LLM_MODEL ?? 'gpt-4o-mini',
         response_format: { type: 'json_object' },
@@ -47,7 +48,8 @@ export async function extractStructuredJson<T>(
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        signal: AbortSignal.timeout(25_000),
+      body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
           generationConfig: {
