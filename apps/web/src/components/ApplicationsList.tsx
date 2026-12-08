@@ -1,6 +1,6 @@
 'use client';
 
-import { ExternalLink } from 'lucide-react';
+import { ExternalLink, Search, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { formatDateUtc } from '@/lib/format-date';
 
@@ -51,13 +51,25 @@ export function ApplicationsList({
   applications: ApplicationRow[];
   onSelect?: (id: string) => void;
 }) {
+  const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<'date' | 'alpha'>('date');
   const [sortDesc, setSortDesc] = useState(true);
   const [pageSize, setPageSize] = useState<number>(PAGE_SIZE_OPTIONS[0]);
   const [page, setPage] = useState(1);
 
+  const filtered = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return applications;
+    return applications.filter(
+      (app) =>
+        app.companyName.toLowerCase().includes(q) ||
+        app.roleTitle.toLowerCase().includes(q) ||
+        sourceLabel(app.source).toLowerCase().includes(q)
+    );
+  }, [applications, searchQuery]);
+
   const sorted = useMemo(() => {
-    return [...applications].sort((a, b) => {
+    return [...filtered].sort((a, b) => {
       let order: number;
       if (sortBy === 'date') {
         order = new Date(a.appliedAt).getTime() - new Date(b.appliedAt).getTime();
@@ -68,7 +80,7 @@ export function ApplicationsList({
       }
       return sortDesc ? -order : order;
     });
-  }, [applications, sortBy, sortDesc]);
+  }, [filtered, sortBy, sortDesc]);
 
   const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize));
   const currentPage = Math.min(page, totalPages);
@@ -81,7 +93,7 @@ export function ApplicationsList({
 
   useEffect(() => {
     setPage(1);
-  }, [applications.length, pageSize, sortBy, sortDesc]);
+  }, [applications.length, pageSize, sortBy, sortDesc, searchQuery]);
 
   const handleSort = (col: 'date' | 'alpha') => {
     if (sortBy === col) {
@@ -109,10 +121,32 @@ export function ApplicationsList({
 
   return (
     <section className="rounded-xl border border-zinc-800 bg-zinc-950 p-4">
-      <div className="mb-3 flex items-center justify-between">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-sm font-semibold text-zinc-100">
-          Applications ({applications.length})
+          Applications ({filtered.length}
+          {searchQuery.trim() ? ` of ${applications.length}` : ''})
         </h2>
+        <div className="relative w-full sm:w-64">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search company, role, source..."
+            aria-label="Search applications"
+            className="w-full rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pl-8 pr-7 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear search"
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
       </div>
 
       {applications.length === 0 ? (
@@ -120,6 +154,13 @@ export function ApplicationsList({
           <p className="text-sm font-medium text-zinc-200">No applications yet</p>
           <p className="mt-1 text-xs text-zinc-500">
             Run Gmail sync or paste a job link to see applications here.
+          </p>
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="rounded-lg border border-dashed border-zinc-800 px-4 py-10 text-center">
+          <p className="text-sm font-medium text-zinc-200">No matching applications</p>
+          <p className="mt-1 text-xs text-zinc-500">
+            No applications match &ldquo;{searchQuery.trim()}&rdquo;.
           </p>
         </div>
       ) : (

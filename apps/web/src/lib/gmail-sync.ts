@@ -248,8 +248,6 @@ async function extractAndIngestParsedMessage(args: {
   const { parsed, channel, extractJson, ingestCandidate, ingestStore } = args;
   const rawPayload = buildRawPayload(parsed);
 
-  const deadline = Date.now() + 240_000;
-
   try {
     const prompt = buildEmailPromptInput(
       parsed.direction,
@@ -263,10 +261,7 @@ async function extractAndIngestParsedMessage(args: {
       prompt,
       ExtractedApplicationSchema
     );
-    if (
-      !extracted.isJobRelated ||
-      (extracted.intent !== 'new_application' && extracted.intent !== 'cold_outreach')
-    ) {
+    if (!extracted.isJobRelated || extracted.intent === 'noise') {
       await ingestStore.upsertIngestionLog({
         channel,
         externalId: parsed.id,

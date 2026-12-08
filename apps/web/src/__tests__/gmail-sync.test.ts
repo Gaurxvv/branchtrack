@@ -404,7 +404,7 @@ describe('syncGmailForOwner', () => {
     });
   });
 
-  it('logs but does not ingest sent status updates', async () => {
+  it('ingests sent status updates', async () => {
     vi.stubEnv('ENCRYPTION_KEY', TEST_KEY);
     const encrypted = encryptSecret('refresh-token-1', TEST_KEY);
     const upsertedLogs: Array<{ channel: string; externalId: string; status: string }> = [];
@@ -464,13 +464,19 @@ describe('syncGmailForOwner', () => {
       },
     });
 
-    expect(summary).toEqual({ inspected: 1, processed: 0, ignored: 1, failed: 0 });
-    expect(ingestCandidate).not.toHaveBeenCalled();
-    expect(upsertedLogs[0]).toMatchObject({
-      channel: 'gmail_sent',
-      externalId: 'msg-reply',
-      status: 'ignored',
-    });
+    expect(summary).toEqual({ inspected: 1, processed: 1, ignored: 0, failed: 0 });
+    expect(ingestCandidate).toHaveBeenCalledTimes(1);
+    expect(ingestCandidate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        channel: 'gmail_sent',
+        externalId: 'msg-reply',
+        extracted: expect.objectContaining({
+          intent: 'status_update',
+          statusUpdate: 'interview',
+        }),
+      })
+    );
+    expect(upsertedLogs).toEqual([]);
   });
 
   it('paginates history.list and messages.list via nextPageToken and excludes drafts', async () => {
